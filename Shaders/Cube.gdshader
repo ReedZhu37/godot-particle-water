@@ -1,7 +1,10 @@
 shader_type spatial;
-uniform int material_kind = 1;
+varying flat int material_kind;
 varying vec3 local_position;
-void vertex() { local_position = VERTEX; }
+void vertex() {
+    local_position = VERTEX;
+    material_kind = int(INSTANCE_CUSTOM.w + 0.5);
+}
 
 float grain_noise(vec3 cell) {
     return fract(sin(dot(cell,vec3(12.9898,78.233,37.719)))*4375.5453);

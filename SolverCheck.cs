@@ -22,6 +22,7 @@ internal static class SolverCheck
         }
         var initial = await scene.ReadParticles();
         CheckBounds(scene,initial);
+        await CheckWaterPlacement(scene);
         await CheckConsoleFlow(scene);
         await CheckProfiles(scene);
         await CheckGlass(scene);
@@ -87,10 +88,51 @@ internal static class SolverCheck
         Require((await scene.ReadCube())[15] == 0, "复位后方块仍在参与求解");
         using var shortcut = new InputEventKey { Keycode=Key.B, Pressed=true };
         scene._UnhandledInput(shortcut);
+        Require((await scene.ReadCube())[15] == 0 && scene.Closed, "放置预览提前生成了方块");
+        var placementPixel = scene.GetViewport().GetCamera3D().UnprojectPosition(new Vector3(3.2f,2.6f,0.8f));
+        Pointer(scene,placementPixel,true);
+        Pointer(scene,placementPixel,false);
         Require(scene.Running && !scene.Closed && (await scene.ReadCube())[15] > 0,
-            "关闸时按 B 未开始投掷");
+            "关闸时确认放置未释放水体");
+        await CheckMultipleBlocks(scene);
         scene.ResetTank();
         GD.Print($"DAM_BREAK_OK particles={scene.Grid.Count} steps=900 live/single_step/pause/reset/bounds/outflow/return/damping=pass");
+    }
+
+    private static async Task CheckWaterPlacement(DamBreak scene)
+    {
+        scene.ResetWater(WaterStart.Basin);
+        scene.Toggle();
+        var pool=await scene.ReadParticles();
+        await DebugMenuCheck.Click(scene,"DebugHome");
+        await DebugMenuCheck.Click(scene,"DebugSimulation");
+        await DebugMenuCheck.Click(scene,"AddWater");
+        var camera=scene.GetViewport().GetCamera3D();
+        var target=camera.UnprojectPosition(new Vector3(3.2f,4.1f,3.2f));
+        void Click(Vector2 at) { Pointer(scene,at,true); Pointer(scene,at,false); }
+        Click(target);
+        var added=await scene.ReadParticles();
+        int increase=added.Length-pool.Length;
+        Require(increase>8 && pool.SequenceEqual(added.Take(pool.Length)) && !scene.Running,
+            "暂停加水时原池水或时钟发生变化");
+        Vector3 center=Vector3.Zero;
+        for(int i=pool.Length;i<added.Length;i+=8) center+=new Vector3(added[i],added[i+1],added[i+2]);
+        center/=increase/8;
+        Require(camera.UnprojectPosition(center).DistanceTo(target)<1,"水团未出现在预览位置");
+        Click(target);
+        Require((await scene.ReadParticles()).Length==added.Length,"同一位置生成了重叠水团");
+        Click(camera.UnprojectPosition(new Vector3(1.0f,4.2f,3.2f)));
+        Require((await scene.ReadParticles()).Length==added.Length+increase,"连续加水失败");
+        scene.Advance(8);
+        var falling=await scene.ReadParticles();
+        Require(falling.All(float.IsFinite) && falling[pool.Length+1]<added[pool.Length+1],"新增的水团未下落");
+        using var cancel=new InputEventKey {Keycode=Key.Escape,Pressed=true};
+        scene._UnhandledInput(cancel);
+        Click(camera.UnprojectPosition(new Vector3(5.5f,4.2f,3.2f)));
+        Require((await scene.ReadParticles()).Length==falling.Length,"退出放置后仍在加水");
+        scene.ResetTank();
+        Require((await scene.ReadParticles()).Length==pool.Length,"复位未清除新增水量");
+        GD.Print($"ADD_WATER_OK added_per_click={increase/8} repeat/overlap/pause/fall/reset");
     }
 
     private static async Task CheckConsoleFlow(DamBreak scene)
@@ -225,6 +267,7 @@ internal static class SolverCheck
         float foamWet = 0;
         foreach (BlockMaterial kind in Enum.GetValues<BlockMaterial>())
         {
+            scene.ResetWater(WaterStart.Basin);
             scene.RestoreWaterForCheck(calm,startStep);
             using var key = new InputEventKey { Keycode=kind switch {
                 BlockMaterial.Foam => Key.Key1, BlockMaterial.Pine => Key.Key2, _ => Key.Key3
@@ -297,18 +340,161 @@ internal static class SolverCheck
         await DebugMenuCheck.Click(scene,"DebugHome");
         Require(scene.NextMaterial==BlockMaterial.Pine,"材质按钮选择失败");
         Require(Mathf.IsEqualApprox((await scene.ReadDynamics())[3],BlockMaterial.Steel.Density()),"选择下一材质改变了已有方块");
-        var camera=scene.GetViewport().GetCamera3D();
-        Vector2 pixel=camera.UnprojectPosition(new Vector3(5.35f,1.7f,0.8f));
-        using var click=new InputEventMouseButton { ButtonIndex=MouseButton.Left,Pressed=true,Position=pixel };
-        scene.GetViewport().PushInput(click,true);
-        var aimed=await scene.ReadCube();
-        Require(!scene.Running && aimed[3]>4.5f && aimed[7]>ParticleSolver.Tank.Y &&
-            Mathf.IsEqualApprox((await scene.ReadDynamics())[3],BlockMaterial.Pine.Density()),"点选重投失败");
-        await frame();
-        Require(aimed.SequenceEqual(await scene.ReadCube()),"暂停投掷后未冻结");
+        await CheckPointer(scene);
+        GD.Print("MATERIALS_OK rotate/contacts/foam_float/pine_float/steel_floor/pause/reset=pass");
+    }
+
+    private static void Pointer(DamBreak scene, Vector2 pixel, bool down)
+    {
+        using var ev = new InputEventMouseButton { ButtonIndex=MouseButton.Left, Pressed=down, Position=pixel,
+            ButtonMask=down ? MouseButtonMask.Left : 0 };
+        scene.GetViewport().PushInput(ev,true);
+    }
+
+    private static async Task CheckPointer(DamBreak scene)
+    {
+        var viewport = scene.GetViewport();
+        var camera = viewport.GetCamera3D();
+        var pixel = camera.UnprojectPosition(new Vector3(3.8f,2.6f,0.8f));
+        var before = await scene.ReadCube();
+        void Click(Vector2 p) { Pointer(scene,p,true); Pointer(scene,p,false); }
+        void Move(Vector2 from, Vector2 to) {
+            using var ev = new InputEventMouseMotion { Position=to, Relative=to-from, ButtonMask=MouseButtonMask.Left };
+            viewport.PushInput(ev,true);
+        }
+        Click(pixel);
+        scene.TogglePlacement();
+        using var esc = new InputEventKey { Keycode=Key.Escape, Pressed=true };
+        scene._UnhandledInput(esc);
+        Click(pixel);
+        Require(before.SequenceEqual(await scene.ReadCube()), "空点或取消后误放置方块");
+        scene.TogglePlacement();
+        Click(new Vector2(5,5));
+        Require(before.SequenceEqual(await scene.ReadCube()), "无效射线替换了方块");
+        Click(pixel);
+        var placed = await scene.ReadCube();
+        var center = new Vector3(placed[3],placed[7],placed[11]);
+        Require(!scene.Running && camera.UnprojectPosition(center).DistanceTo(pixel)<1 &&
+            new Vector3(placed[12],placed[13],placed[14])==Vector3.Zero &&
+            Mathf.IsEqualApprox((await scene.ReadDynamics())[3],BlockMaterial.Pine.Density()), "方块未在鼠标处静止放置");
+        Vector2 miss = pixel + new Vector2(130,0);
+        Pointer(scene,miss,true);
+        Move(miss,pixel);
         scene.SingleStep();
-        Require((await scene.ReadCube())[7]<aimed[7],"单步下落失败");
-        GD.Print("MATERIALS_OK rotate/contacts/foam_float/pine_float/steel_floor/aim/pause/reset=pass");
+        Pointer(scene,pixel,false);
+        var missed = await scene.ReadCube();
+        Require(Mathf.Abs(missed[12])+Mathf.Abs(missed[14])<1e-5f && missed[7]<placed[7],
+            "未命中物体时施加了拖拽力");
+        var grip = camera.UnprojectPosition(center+new Vector3(0.19f,0.22f,ParticleSolver.CubeHalf));
+        var target = grip + new Vector2(90,-25);
+        Pointer(scene,grip,true);
+        Move(grip,target);
+        Require(missed.SequenceEqual(await scene.ReadCube()), "暂停时拖拽改变了方块位姿");
+        scene.Advance(4);
+        var pulled = await scene.ReadCube();
+        var spin = await scene.ReadDynamics();
+        Require(pulled[12]>0.15f && new Vector3(spin[0],spin[1],spin[2]).Length()>0.15f,
+            $"偏心拖拽未产生平移和转动 vx={pulled[12]:F3}, spin={spin[0]:F3},{spin[1]:F3},{spin[2]:F3}");
+        Pointer(scene,target,false);
+        scene.SingleStep();
+        var released = await scene.ReadCube();
+        Require(Mathf.Abs(released[12]-pulled[12])<0.015f && released[3]>pulled[3],
+            "释放后仍有拉力或水平惯性丢失");
+        GD.Print($"CONTROLLER_OK placement_error_px={camera.UnprojectPosition(center).DistanceTo(pixel):F3} off_center_vx={pulled[12]:F3} release_vx={released[12]:F3}");
+    }
+
+    internal static async Task CheckMultipleBlocks(DamBreak scene)
+    {
+        void Place(BlockMaterial kind, Vector3 center) {
+            scene.SelectMaterial(kind);
+            scene.PlaceCube(center);
+        }
+        async Task Steps(int count) {
+            while (count>0) {
+                int batch=Math.Min(4,count);
+                scene.Advance(batch);
+                await scene.ToSignal(scene.GetTree(),SceneTree.SignalName.ProcessFrame);
+                count-=batch;
+            }
+        }
+        var camera=scene.GetViewport().GetCamera3D();
+        var original=camera.GlobalTransform;
+        void Pull(Vector3 from, Vector3 to) {
+            var start=camera.UnprojectPosition(from);
+            var end=camera.UnprojectPosition(to);
+            Pointer(scene,start,true);
+            using var move=new InputEventMouseMotion { Position=end,Relative=end-start,ButtonMask=MouseButtonMask.Left };
+            scene.GetViewport().PushInput(move,true);
+        }
+        scene.ResetWater(WaterStart.Basin);
+        Place(BlockMaterial.Foam,new Vector3(1.1f,1.4f,0.8f));
+        Place(BlockMaterial.Pine,new Vector3(3.2f,1.4f,0.8f));
+        Place(BlockMaterial.Steel,new Vector3(5.3f,1.4f,0.8f));
+        await Steps(270);
+        var foam=await scene.ReadCube(0);
+        var pine=await scene.ReadCube(1);
+        var steel=await scene.ReadCube(2);
+        Require(foam[7]>pine[7]+0.10f && pine[7]>steel[7]+0.08f, "同时入水的不同材质沉浮异常");
+        var folder=OS.GetCmdlineUserArgs().FirstOrDefault(s=>s.StartsWith("--snapshots="))?.Split('=',2)[1];
+        if(folder!=null) {
+            RenderingServer.ForceDraw(false);
+            using var image=scene.GetViewport().GetTexture().GetImage();
+            Require(image.SavePng(Path.Combine(folder,"multi-blocks.png"))==Error.Ok,"无法保存多材质画面");
+        }
+
+        // Two older blocks share a camera ray. Append across the allocation boundary, then pick
+        // from opposite ends of the tank to verify depth selection independently of insertion order.
+        scene.ResetWater(WaterStart.Basin);
+        var front=new Vector3(4.9f,2.9f,0.8f);
+        var back=new Vector3(1.2f,2.9f,0.8f);
+        Place(BlockMaterial.Foam,front);
+        Place(BlockMaterial.Steel,back);
+        var first=await scene.ReadCube(0);
+        for(int i=0;i<3;i++) Place(BlockMaterial.Pine,new Vector3(1.5f+1.5f*i,1.2f,0.8f));
+        Require(first.SequenceEqual(await scene.ReadCube(0)) &&
+            Mathf.IsEqualApprox((await scene.ReadDynamics(0))[3],BlockMaterial.Foam.Density()) &&
+            Mathf.IsEqualApprox((await scene.ReadDynamics(1))[3],BlockMaterial.Steel.Density()) &&
+            (await scene.ReadCube(4))[15]>0,"扩容后已有方块的状态或材质丢失");
+        try {
+            for(int side=0;side<2;side++) {
+                var center=side==0 ? front : back;
+                camera.GlobalPosition=new Vector3(side==0 ? 14f : -8f,2.9f,0.8f);
+                camera.LookAt(center,Vector3.Up);
+                Vector3 target=center+Vector3.Up*0.8f;
+                var old=await scene.ReadCube(side);
+                var other=await scene.ReadCube(1-side);
+                Pull(center,target);
+                scene.Advance(2);
+                Pointer(scene,camera.UnprojectPosition(target),false);
+                float dv=(await scene.ReadCube(side))[13]-old[13];
+                float otherDv=(await scene.ReadCube(1-side))[13]-other[13];
+                float freeFall=-2*ParticleSolver.Dt*DamBreak.SessionSettings[WaterSettings.Gravity];
+                Require(dv>freeFall+0.15f && Math.Abs(otherDv-freeFall)<0.015f,
+                    $"拖拽未只选中最近方块 side={side}, dv={dv:F3}, other={otherDv:F3}, free={freeFall:F3}");
+            }
+            scene.ResetWater(WaterStart.Basin);
+            var left=new Vector3(2.6f,2.8f,0.8f);
+            Place(BlockMaterial.Steel,left);
+            Place(BlockMaterial.Foam,left+Vector3.Right*0.92f);
+            camera.GlobalPosition=left+Vector3.Back*10;
+            camera.LookAt(left,Vector3.Up);
+            Pull(left,left+Vector3.Right*1.6f);
+            await Steps(12);
+            var pushed=await scene.ReadCube(1);
+            Require(pushed[12]>0.5f && pushed[3]>left.X+1.0f,"被撞方块未收到水平冲量");
+            Pointer(scene,camera.UnprojectPosition(left+Vector3.Right*1.6f),false);
+            scene.ResetWater(WaterStart.Basin);
+            Place(BlockMaterial.Steel,new Vector3(3.2f,0.43f,0.8f));
+            Place(BlockMaterial.Steel,new Vector3(3.2f,1.48f,0.8f));
+            await Steps(120);
+            var low=await scene.ReadCube(0);
+            var high=await scene.ReadCube(1);
+            Require(high[7]-low[7]>0.82f && high[7]-low[7]<1.02f, "堆叠方块出现穿透或未落稳");
+            GD.Print($"MULTI_BLOCK_OK float_heights={foam[7]:F2}/{pine[7]:F2}/{steel[7]:F2} growth=5 nearest_pick=both_sides impact_vx={pushed[12]:F2} stack_gap={high[7]-low[7]:F3}");
+        } finally {
+            camera.GlobalTransform=original;
+            scene.CancelInteraction();
+        }
     }
 
     private static void CheckBounds(DamBreak scene,float[] states)

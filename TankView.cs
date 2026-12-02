@@ -4,17 +4,23 @@ using System;
 internal sealed class TankView
 {
     public MultiMesh Instances { get; }
-    public MultiMesh CubeInstance { get; }
+    public MultiMesh CubeInstance { get; private set; }
+    internal const int InitialBlockCapacity = 4;
     private readonly MultiMeshInstance3D _cube = new() { Visible = false };
+    private readonly MeshInstance3D _placement = new() { Visible = false, Name = "PlacementPreview",
+        CastShadow = GeometryInstance3D.ShadowCastingSetting.Off };
+    private readonly SphereMesh _waterPreview = new() { Radius=ParticleSolver.BlobRadius, Height=2*ParticleSolver.BlobRadius };
+    internal Camera3D Camera => _camera;
+    internal bool HasBlock => _cube.Visible;
     private readonly ShaderMaterial _surface = new();
     private readonly ShaderMaterial _submergedEdges = new();
     private readonly MultiMeshInstance3D _beads = new();
     private readonly ShaderMaterial _beadMaterial = new();
     public WaterSurface Water { get; } = new();
     private readonly Node3D _gate = new();
-    private readonly Camera3D _camera = new() { Projection = Camera3D.ProjectionType.Orthogonal, Size = 7.05f, Far = 36f };
-    private readonly Node3D _root;
-    private float _yaw = 0.32f, _pitch = 0.36f;
+    private readonly Camera3D _camera = new() { Projection = Camera3D.ProjectionType.Orthogonal, Size = 10.8f, Far = 36f };
+    private readonly DamBreak _root;
+    private float _yaw = 0.48f, _pitch = 0.41f;
 
     public TankView(DamBreak root)
     {
@@ -66,7 +72,7 @@ internal sealed class TankView
         var bead = new SphereMesh { Radius = root.Grid.Radius, Height = 2*root.Grid.Radius,
             RadialSegments = 10, Rings = 5, Material = _beadMaterial };
         Instances = new MultiMesh { TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
-            UseCustomData = true, Mesh = bead, InstanceCount = root.Grid.Count,
+            UseCustomData = true, Mesh = bead, InstanceCount = root.Grid.Capacity, VisibleInstanceCount = root.Grid.Count,
             CustomAabb = new Aabb(Vector3.Zero, size).Grow(0.2f) };
         _beads.Multimesh = Instances;
         root.AddChild(_beads);
@@ -75,10 +81,17 @@ internal sealed class TankView
         _submergedEdges.Shader = GD.Load<Shader>("res://Shaders/SubmergedEdges.gdshader");
         var block = new BoxMesh { Size = Vector3.One * edge, Material = _surface };
         CubeInstance = new MultiMesh { TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
-            UseCustomData = true, Mesh = block, InstanceCount = 1,
+            UseCustomData = true, Mesh = block, InstanceCount = InitialBlockCapacity, VisibleInstanceCount = 0,
             CustomAabb = new Aabb(Vector3.Zero, size + Vector3.Up*2).Grow(0.1f) };
         _cube.Multimesh = CubeInstance;
         root.AddChild(_cube);
+        _placement.Mesh = block;
+        _placement.MaterialOverride = new StandardMaterial3D {
+            ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+            Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+            AlbedoColor = new Color("9ae8d985")
+        };
+        root.AddChild(_placement);
         root.AddChild(_camera);
         _camera.Compositor = new Compositor { CompositorEffects = new() { Water } };
         _camera.Current = true;
@@ -110,28 +123,60 @@ internal sealed class TankView
         _beads.Visible = !enabled;
         _surface.NextPass = enabled ? null : _submergedEdges;
     }
-    public void ShowCube(bool visible) => _cube.Visible = visible;
-    public void SetMaterial(BlockMaterial kind) => _surface.SetShaderParameter("material_kind",(int)kind);
+    public void ClearBlocks()
+    {
+        CubeInstance.VisibleInstanceCount = 0;
+        _cube.Visible = false;
+    }
 
-    // The middle of the visible ray segment through the tank gives an aim point at any camera angle.
-    public Vector2? ThrowTarget(Vector2 pixel)
+    public void AppendBlock(ParticleSolver solver)
+    {
+        int count = CubeInstance.VisibleInstanceCount;
+        if (count == CubeInstance.InstanceCount) {
+            var previous = CubeInstance;
+            int capacity = checked(count * 2);
+            CubeInstance = new MultiMesh { TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+                UseCustomData = true, Mesh = previous.Mesh, InstanceCount = capacity,
+                VisibleInstanceCount = count, CustomAabb = previous.CustomAabb };
+            _cube.Multimesh = CubeInstance;
+            var mesh = CubeInstance.GetRid();
+            RenderingServer.CallOnRenderThread(Callable.From(() => {
+                solver.ResizeBlocks(mesh, capacity);
+                GC.KeepAlive(previous);
+            }));
+        }
+        CubeInstance.VisibleInstanceCount = count + 1;
+        _cube.Visible = true;
+    }
+
+    public void Preview(Vector3? point,bool water=false)
+    {
+        _placement.Visible = point.HasValue;
+        if (point is Vector3 p) {
+            _placement.Mesh=water ? _waterPreview : CubeInstance.Mesh;
+            _placement.Position=p;
+        }
+    }
+
+    // Intersect the cursor ray with the volume of legal block centres, including the open top.
+    public Vector3? PlacementAt(Vector2 pixel,bool water=false)
     {
         Vector3 origin = _camera.ProjectRayOrigin(pixel), direction = _camera.ProjectRayNormal(pixel);
+        Vector3 lo = Vector3.One * (water ? ParticleSolver.BlobRadius+_root.Grid.Radius : ParticleSolver.CubeHalf);
+        Vector3 hi = ParticleSolver.Tank - lo + Vector3.Up * (water ? 0 : 1.6f);
         float enter = 0, exit = _camera.Far;
         for (int k=0; k<3; k++)
         {
-            float edge = ParticleSolver.Tank[k];
             if (Mathf.Abs(direction[k]) < 1e-6f)
             {
-                if (origin[k] < 0 || origin[k] > edge) return null;
+                if (origin[k] < lo[k] || origin[k] > hi[k]) return null;
                 continue;
             }
-            float a = -origin[k]/direction[k], b = (edge-origin[k])/direction[k];
+            float a = (lo[k]-origin[k])/direction[k], b = (hi[k]-origin[k])/direction[k];
             enter = Mathf.Max(enter,Mathf.Min(a,b)); exit = Mathf.Min(exit,Mathf.Max(a,b));
             if (enter > exit) return null;
         }
-        Vector3 hit = origin + direction*((enter+exit)*0.5f);
-        return new Vector2(hit.X,hit.Z);
+        return origin + direction*((enter+exit)*0.5f);
     }
     public void Rotate(Vector2 delta)
     {
@@ -139,10 +184,10 @@ internal sealed class TankView
         _pitch = Mathf.Clamp(_pitch + delta.Y * 0.006f, 0.08f, 1.4f);
         Aim();
     }
-    public void Zoom(float amount) => _camera.Size = Mathf.Clamp(_camera.Size*amount, 3.9f, 8f);
+    public void Zoom(float amount) => _camera.Size = Mathf.Clamp(_camera.Size*amount, 3.9f, 15f);
     private void Aim()
     {
-        var target = new Vector3(3.2f,1.94f,0.8f);
+        var target = ParticleSolver.Tank*0.5f;
         var direction = new Vector3(Mathf.Sin(_yaw)*Mathf.Cos(_pitch), Mathf.Sin(_pitch),
             Mathf.Cos(_yaw)*Mathf.Cos(_pitch));
         _camera.Position = target + direction*11;

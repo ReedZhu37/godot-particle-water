@@ -22,8 +22,8 @@ internal sealed class WaterVolume
         if(!string.IsNullOrEmpty(code.CompileErrorCompute)) throw new InvalidOperationException(code.CompileErrorCompute);
         _shader=Checked(rd.ShaderCreateFromSpirV(code,"Anisotropic particle density"));
         _pipeline=Checked(rd.ComputePipelineCreate(_shader));
-        _neighbors=Checked(rd.StorageBufferCreate((uint)((maxCells.X*maxCells.Y*maxCells.Z+solver.Grid.Count)*4)));
-        _shapes=Checked(rd.StorageBufferCreate((uint)(solver.Grid.Count*80)));
+        _neighbors=Checked(rd.StorageBufferCreate((uint)((maxCells.X*maxCells.Y*maxCells.Z+solver.Grid.Capacity)*4)));
+        _shapes=Checked(rd.StorageBufferCreate((uint)(solver.Grid.Capacity*80)));
         _sum=Checked(rd.StorageBufferCreate((uint)(_lattice.X*_lattice.Y*_lattice.Z*4)));
         using var format=new RDTextureFormat {
             TextureType=RD.TextureType.Type3D, Format=RD.DataFormat.R32Sfloat,
@@ -52,18 +52,20 @@ internal sealed class WaterVolume
         _rd.BufferClear(_neighbors,0,(uint)(cells.X*cells.Y*cells.Z*4));
         var tank=ParticleSolver.Tank;
         static int F(float f) => BitConverter.SingleToInt32Bits(f);
-        Span<int> pc=stackalloc int[]{cells.X,cells.Y,cells.Z,grid.Count,_lattice.X,_lattice.Y,_lattice.Z,0,
+        int count=_solver.Count;
+        Span<int> pc=stackalloc int[]{cells.X,cells.Y,cells.Z,count,_lattice.X,_lattice.Y,_lattice.Z,0,
             F(tank.X),F(tank.Y),F(tank.Z),F(grid.Spacing),
             F(settings[WaterSettings.FitReach]),F(settings[WaterSettings.RimStretch]),F(settings[WaterSettings.RimSmooth]),0,
-            F(settings[WaterSettings.DropSupport]),F(settings[WaterSettings.SheetSupport]),0,0};
+            F(settings[WaterSettings.DropSupport]),F(settings[WaterSettings.SheetSupport]),F(settings[WaterSettings.SprayScale]),0};
         long list=_rd.ComputeListBegin();
         _rd.ComputeListBindComputePipeline(list,_pipeline);
         _rd.ComputeListBindUniformSet(list,_set,0);
         for(int pass=0;pass<4;pass++) {
             pc[7]=pass;
             _rd.ComputeListSetPushConstant(list,MemoryMarshal.AsBytes(pc),(uint)(pc.Length*4));
-            int groups=pass switch { 2=>grid.Count,3=>(voxels+63)/64,_=>(grid.Count+63)/64 };
-            _rd.ComputeListDispatch(list,(uint)groups,1,1);
+            int groups=pass switch { 2=>count,3=>(voxels+63)/64,_=>(count+63)/64 };
+            int rows=(groups+65534)/65535;
+            _rd.ComputeListDispatch(list,(uint)((groups+rows-1)/rows),(uint)rows,1);
             if(pass<3) _rd.ComputeListAddBarrier(list);
         }
         _rd.ComputeListEnd();

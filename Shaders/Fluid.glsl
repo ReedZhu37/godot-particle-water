@@ -4,9 +4,6 @@ layout(local_size_x = 64) in;
 
 struct Particle { vec4 position; vec4 velocity; };
 layout(set = 0, binding = 0, std430) restrict buffer State {
-    vec4 angular_density;     // World angular velocity, body density relative to water.
-    vec4 hydro;               // Immersed fraction, sampled surface height, floor clearance.
-    vec4 contact_properties;  // Body/tank friction and normal restitution.
     Particle particles[];
 };
 layout(set = 0, binding = 1, std430) restrict buffer Prediction { vec4 predicted[]; };
@@ -16,7 +13,21 @@ layout(set = 0, binding = 4, std430) restrict buffer Heads { uint head[]; };
 layout(set = 0, binding = 5, std430) restrict buffer Links { uint link[]; };
 layout(set = 0, binding = 6, std430) writeonly restrict buffer Instances { vec4 rows[]; };
 // Three transform rows and one custom-data row. The same buffer draws the cube.
-layout(set = 0, binding = 7, std430) restrict buffer CubeInstance { vec4 cube_rows[4]; };
+layout(set = 0, binding = 7, std430) writeonly restrict buffer CubeInstances { vec4 render_rows[]; };
+layout(set = 0, binding = 8, std430) restrict buffer Grab {
+    vec4 ray_origin, ray_direction, local_hit_depth;
+    uvec4 picked;
+};
+struct InterfaceSample { vec4 raw; vec4 normal_delta; vec4 acceleration; };
+layout(set = 0, binding = 9, std430) restrict buffer Capillarity { InterfaceSample interface_samples[]; };
+struct Block {
+    vec4 rows[4];              // Three transform rows, then linear velocity and half extent.
+    vec4 angular_density;
+    vec4 hydro;
+    vec4 contact_properties;   // Friction, restitution, material index.
+};
+layout(set = 0, binding = 10, std430) restrict buffer Blocks { Block blocks[]; };
+layout(set = 0, binding = 11, std430) restrict buffer Contacts { vec4 contacts[]; };
 layout(push_constant, std430) uniform Parameters {
     uvec4 grid_count;    // grid dimensions and number of particles
     vec4 extent_radius;  // tank dimensions and particle collision radius
@@ -25,11 +36,14 @@ layout(push_constant, std430) uniform Parameters {
     vec4 flow;           // XSPH blend, cohesion acceleration, glass adhesion, glass drag
     vec4 dynamics;       // gravity, per-step velocity retention, artificial pressure, relaxation
     vec4 block_drag;     // linear, quadratic and angular water resistance
+    vec4 capillary;      // sigma/rho, liquid angle, solid extension angle, Wendland support radius
 } params;
 
 // Equal-mass pair forces in scene units. Applied once per time step before constraint relaxation.
 const uint COHESIVE_DELTA = 10u;
 const uint SEED_PREDICTION = 11u;
+const uint PICK_CUBE = 12u;
+const uint COLLIDE_BLOCKS = 16u, DRAW_BLOCKS = 17u;
 const uint EMPTY = 0xffffffffu;
 const uint PREDICT = 0u, CLEAR_GRID = 1u, BUILD_GRID = 2u, DENSITY = 3u,
            DELTA = 4u, APPLY = 5u, COMMIT = 6u, DRAW = 7u, MOVE_CUBE = 8u, REACT_CUBE = 9u;
@@ -52,12 +66,53 @@ vec3 glass_velocity(vec3 p, vec3 v, float dt) {
     hi.y=0.0;
     vec3 wall=lo+hi;
     vec3 tangential=vec3(wall.y+wall.z,wall.x+wall.z,wall.x+wall.y);
-    return v*exp(-params.flow.w*dt*tangential) + params.flow.z*dt*(hi-lo);
+    float adhesion=params.capillary.x>0.0 ? 0.0 : params.flow.z;
+    return v*exp(-params.flow.w*dt*tangential) + adhesion*dt*(hi-lo);
 }
 
-vec3 cube_center() { return vec3(cube_rows[0].w,cube_rows[1].w,cube_rows[2].w); }
-mat3 cube_basis() { return transpose(mat3(cube_rows[0].xyz,cube_rows[1].xyz,cube_rows[2].xyz)); }
+vec3 cube_center(uint id) { return vec3(blocks[id].rows[0].w,blocks[id].rows[1].w,blocks[id].rows[2].w); }
+mat3 cube_basis(uint id) { return transpose(mat3(blocks[id].rows[0].xyz,blocks[id].rows[1].xyz,blocks[id].rows[2].xyz)); }
 vec3 box_extent(mat3 basis,float h) { return (abs(basis[0])+abs(basis[1])+abs(basis[2]))*h; }
+
+// Pick the rendered rigid mesh in its current local frame. Keep the front face and cursor depth.
+void test_pick(uint id) {
+    float h = blocks[id].rows[3].w;
+    mat3 inverse_basis = transpose(cube_basis(id));
+    vec3 origin = inverse_basis * (ray_origin.xyz - cube_center(id));
+    vec3 direction = inverse_basis * ray_direction.xyz;
+    float enter = 0.0, leave = 1e8;
+    for (int axis=0; axis<3; ++axis) {
+        if (abs(direction[axis]) < 1e-6) {
+            if (abs(origin[axis]) > h) return;
+        } else {
+            float a = (-h-origin[axis])/direction[axis], b = (h-origin[axis])/direction[axis];
+            enter = max(enter, min(a,b));
+            leave = min(leave, max(a,b));
+        }
+    }
+    if (enter > leave || leave <= 0.0) return;
+    float depth = enter > 0.0 ? enter : leave;
+    if (local_hit_depth.w > 0.0 && depth >= local_hit_depth.w) return;
+    picked.x = id;
+    local_hit_depth = vec4(origin + depth*direction, depth);
+}
+
+void pull_grab(vec3 center, mat3 basis, float h, float density, float dt, inout vec3 v, inout vec3 omega) {
+    if (local_hit_depth.w <= 0.0) return;
+    vec3 target = ray_origin.xyz + local_hit_depth.w * ray_direction.xyz;
+    target = clamp(target, vec3(0), params.extent_radius.xyz + vec3(0,1.6,0));
+    vec3 arm = basis * local_hit_depth.xyz;
+    vec3 point_velocity = v + cross(omega, arm);
+    float frequency = clamp(12.0 * pow(density, -0.25), 7.0, 16.0);
+    vec3 acceleration = frequency*frequency*(target-center-arm) - 2.0*frequency*point_velocity;
+    // A point impulse accelerates both the centre and the rotating arm. Invert its effective mass.
+    float inv_inertia = 1.5/(h*h);
+    vec3 impulse = dt * (acceleration + inv_inertia*dot(arm,acceleration)*arm) /
+                   (1.0 + inv_inertia*dot(arm,arm));
+    impulse *= min(1.0, 85.0*dt/max(length(impulse), 1e-6));
+    v += impulse;
+    omega += inv_inertia * cross(arm,impulse);
+}
 
 mat3 advance_basis(mat3 basis,vec3 omega,float dt) {
     float speed=length(omega);
@@ -76,7 +131,7 @@ mat3 advance_basis(mat3 basis,vec3 omega,float dt) {
 
 // Four local water columns. Probe dimensions are fixed in world units.
 // Ignore isolated spray. Sampling beside the box keeps the displaced cavity out of the estimate.
-const uint LAYERS=26u;
+const uint LAYERS=40u; // 6.4-unit tank at 0.16 units per buoyancy sample.
 const float layer_height=0.16;
 shared uint bins[4u*LAYERS];
 shared vec4 water_motion[64], forces[64], moments[64];
@@ -126,12 +181,12 @@ void sample_water(uint lane,vec3 c,vec3 extent) {
     }
 }
 
-void wall_impulse(vec3 r,vec3 n,float inv_inertia,inout vec3 v,inout vec3 omega) {
+void wall_impulse(vec3 r,vec3 n,float inv_inertia,vec2 material,inout vec3 v,inout vec3 omega) {
     vec3 relative=v+cross(omega,r);
     float inward=dot(relative,n);
     if (inward>=0.0) return;
     vec3 lever=cross(r,n);
-    float bounce=inward < -0.8 ? contact_properties.y : 0.0;
+    float bounce=inward < -0.8 ? material.y : 0.0;
     float j=-(1.0+bounce)*inward/(1.0+inv_inertia*dot(lever,lever));
     v+=j*n; omega+=inv_inertia*j*lever;
     relative=v+cross(omega,r);
@@ -139,11 +194,11 @@ void wall_impulse(vec3 r,vec3 n,float inv_inertia,inout vec3 v,inout vec3 omega)
     float speed=length(tangential);
     if (speed<1e-6) return;
     vec3 t=tangential/speed, arm=cross(r,t);
-    float friction=min(contact_properties.x*j,speed/(1.0+inv_inertia*dot(arm,arm)));
+    float friction=min(material.x*j,speed/(1.0+inv_inertia*dot(arm,arm)));
     v-=friction*t; omega-=inv_inertia*friction*arm;
 }
 
-void collide_tank(mat3 basis,float h,inout vec3 c,inout vec3 v,inout vec3 omega) {
+void collide_tank(mat3 basis,float h,vec2 material,inout vec3 c,inout vec3 v,inout vec3 omega) {
     vec3 extent=box_extent(basis,h), tank=params.extent_radius.xyz;
     c=max(c,extent); c.xz=min(c.xz,tank.xz-extent.xz);
     // Solve normal and friction impulses at touching corners, with an open top.
@@ -151,18 +206,18 @@ void collide_tank(mat3 basis,float h,inout vec3 c,inout vec3 v,inout vec3 omega)
         vec3 signs=vec3((i&1)==0?-1:1,(i&2)==0?-1:1,(i&4)==0?-1:1);
         vec3 r=basis*(h*signs), q=c+r;
         float inv_inertia=1.5/(h*h);
-        if(q.y<0.002) wall_impulse(r,vec3(0,1,0),inv_inertia,v,omega);
-        if(q.x<0.002) wall_impulse(r,vec3(1,0,0),inv_inertia,v,omega);
-        if(q.x>tank.x-0.002) wall_impulse(r,vec3(-1,0,0),inv_inertia,v,omega);
-        if(q.z<0.002) wall_impulse(r,vec3(0,0,1),inv_inertia,v,omega);
-        if(q.z>tank.z-0.002) wall_impulse(r,vec3(0,0,-1),inv_inertia,v,omega);
+        if(q.y<0.002) wall_impulse(r,vec3(0,1,0),inv_inertia,material,v,omega);
+        if(q.x<0.002) wall_impulse(r,vec3(1,0,0),inv_inertia,material,v,omega);
+        if(q.x>tank.x-0.002) wall_impulse(r,vec3(-1,0,0),inv_inertia,material,v,omega);
+        if(q.z<0.002) wall_impulse(r,vec3(0,0,1),inv_inertia,material,v,omega);
+        if(q.z>tank.z-0.002) wall_impulse(r,vec3(0,0,-1),inv_inertia,material,v,omega);
     }
 }
 
-void move_cube(uint lane) {
-    float dt=params.kernel.z,h=cube_rows[3].w, density=angular_density.w;
-    vec3 c=cube_center(), v=cube_rows[3].xyz, omega=angular_density.xyz;
-    mat3 basis=cube_basis();
+void move_cube(uint id,uint lane) {
+    float dt=params.kernel.z,h=blocks[id].rows[3].w, density=blocks[id].angular_density.w;
+    vec3 c=cube_center(id), v=blocks[id].rows[3].xyz, omega=blocks[id].angular_density.xyz;
+    mat3 basis=cube_basis(id);
     vec3 extent=box_extent(basis,h);
     sample_water(lane,c,extent);
     // 4x4x4 equal-volume samples integrate displaced volume and its moment about the centre of mass.
@@ -187,14 +242,140 @@ void move_cube(uint lane) {
         float fraction=forces[0].w/64.0;
         v+=dt*(vec3(0,-params.dynamics.x,0)+forces[0].xyz/64.0);
         omega+=dt*(1.5/(h*h))*moments[0].xyz/64.0;
+        if (picked.x == id) pull_grab(c,basis,h,density,dt,v,omega);
         omega*=exp(-dt*(0.04+params.block_drag.z*fraction));
         basis=advance_basis(basis,omega,dt);
         c+=dt*v;
-        collide_tank(basis,h,c,v,omega);
+        collide_tank(basis,h,blocks[id].contact_properties.xy,c,v,omega);
         mat3 row=transpose(basis);
-        cube_rows[0]=vec4(row[0],c.x); cube_rows[1]=vec4(row[1],c.y); cube_rows[2]=vec4(row[2],c.z);
-        cube_rows[3].xyz=v; angular_density.xyz=omega;
-        hydro=vec4(fraction,moments[0].w/64.0,c.y-box_extent(basis,h).y,0);
+        blocks[id].rows[0]=vec4(row[0],c.x); blocks[id].rows[1]=vec4(row[1],c.y); blocks[id].rows[2]=vec4(row[2],c.z);
+        blocks[id].rows[3].xyz=v; blocks[id].angular_density.xyz=omega;
+        blocks[id].hydro=vec4(fraction,moments[0].w/64.0,c.y-box_extent(basis,h).y,0);
+    }
+}
+
+// A separating-axis test on both boxes' face normals and the nine edge cross products.
+bool test_axis(vec3 axis,vec3 delta,mat3 a,mat3 b,float ha,float hb,inout float depth,inout vec3 normal) {
+    float squared=dot(axis,axis);
+    if(squared<1e-8) return true;
+    axis*=inversesqrt(squared);
+    float distance=dot(delta,axis);
+    float overlap=ha*dot(abs(transpose(a)*axis),vec3(1))+
+                  hb*dot(abs(transpose(b)*axis),vec3(1))-abs(distance);
+    if(overlap < -0.0003) return false;
+    if(overlap < depth) {
+        depth=overlap;
+        normal=distance<0.0 ? -axis : axis;
+    }
+    return true;
+}
+
+// Point on the supporting face, edge or vertex nearest the opposing contact feature.
+vec3 support_point(vec3 c,mat3 basis,float h,vec3 normal,vec3 reference) {
+    vec3 direction=transpose(basis)*normal;
+    vec3 point=clamp(transpose(basis)*(reference-c),vec3(-h),vec3(h));
+    for(int k=0;k<3;k++) if(abs(direction[k])>0.0005) point[k]=sign(direction[k])*h;
+    return c+basis*point;
+}
+
+float contact_mass(vec3 arm,vec3 dir,float inv_mass,float inv_inertia) {
+    vec3 lever=cross(arm,dir);
+    return inv_mass + inv_inertia*dot(lever,lever);
+}
+
+void store_motion(uint id,vec3 c,vec3 v,vec3 omega) {
+    blocks[id].rows[0].w=c.x; blocks[id].rows[1].w=c.y; blocks[id].rows[2].w=c.z;
+    blocks[id].rows[3].xyz=v;
+    blocks[id].angular_density.xyz=omega;
+}
+
+// Maximum translation along dir before a box meets the floor or a side of the open tank.
+float translation_room(vec3 c,vec3 extent,vec3 dir) {
+    float room=1e8;
+    for(int k=0;k<3;k++) {
+        if(dir[k]<-1e-6) room=min(room,(extent[k]-c[k])/dir[k]);
+        if(k!=1 && dir[k]>1e-6) room=min(room,(params.extent_radius[k]-extent[k]-c[k])/dir[k]);
+    }
+    return max(room,0.0);
+}
+
+bool resolve_pair(uint i,uint j) {
+    vec3 ca=cube_center(i),cb=cube_center(j),delta=cb-ca;
+    float ha=blocks[i].rows[3].w,hb=blocks[j].rows[3].w;
+    if(dot(delta,delta)>3.001*(ha+hb)*(ha+hb)) return false;
+    mat3 a=cube_basis(i),b=cube_basis(j);
+    vec3 n=vec3(0,1,0);
+    float depth=1e8;
+    for(int k=0;k<3;k++) {
+        int axis=(k+1)%3; // Prefer vertical separation when identical boxes spawn at the same point.
+        if(!test_axis(a[axis],delta,a,b,ha,hb,depth,n) ||
+           !test_axis(b[axis],delta,a,b,ha,hb,depth,n)) return false;
+    }
+    for(int k=0;k<3;k++) for(int l=0;l<3;l++)
+        if(!test_axis(cross(a[k],b[l]),delta,a,b,ha,hb,depth,n)) return false;
+
+    vec3 ea=box_extent(a,ha), eb=box_extent(b,hb);
+    float room_a=translation_room(ca,ea,-n),room_b=translation_room(cb,eb,n);
+    if(room_a+room_b+0.0001<depth) {
+        // Two boxes cannot fit abreast across the shallow tank. Separate along a free axis.
+        depth=1e8;
+        for(int k=0;k<2;k++) {
+            vec3 axis=vec3(0); axis[k]=delta[k]<0.0 ? -1.0 : 1.0;
+            float overlap=ea[k]+eb[k]-abs(delta[k]);
+            float ra_limit=translation_room(ca,ea,-axis), rb_limit=translation_room(cb,eb,axis);
+            if(overlap<depth && ra_limit+rb_limit>=overlap) {
+                depth=overlap; n=axis; room_a=ra_limit; room_b=rb_limit;
+            }
+        }
+    }
+    vec3 pa=support_point(ca,a,ha,n,(ca+cb)*0.5);
+    vec3 pb=support_point(cb,b,hb,-n,pa);
+    pa=support_point(ca,a,ha,n,pb);
+    vec3 point=(pa+pb)*0.5, ra=point-ca, rb=point-cb;
+    // The common volume factor cancels in the mass and inertia ratios for these equal-size blocks.
+    float ma=1.0/blocks[i].angular_density.w, mb=1.0/blocks[j].angular_density.w;
+    float ia=1.5*ma/(ha*ha), ib=1.5*mb/(hb*hb);
+    vec3 va=blocks[i].rows[3].xyz, vb=blocks[j].rows[3].xyz;
+    vec3 wa=blocks[i].angular_density.xyz, wb=blocks[j].angular_density.xyz;
+    vec2 mat_a=blocks[i].contact_properties.xy, mat_b=blocks[j].contact_properties.xy;
+    vec3 relative=vb+cross(wb,rb)-va-cross(wa,ra);
+    float vn=dot(relative,n);
+    if(vn<0.0) {
+        float bounce=vn < -0.8 ? min(mat_a.y,mat_b.y) : 0.0;
+        float jn=-(1.0+bounce)*vn/(contact_mass(ra,n,ma,ia)+contact_mass(rb,n,mb,ib));
+        vec3 impulse=jn*n;
+        va-=ma*impulse; vb+=mb*impulse;
+        wa-=ia*cross(ra,impulse); wb+=ib*cross(rb,impulse);
+        relative=vb+cross(wb,rb)-va-cross(wa,ra);
+        vec3 tangent=relative-dot(relative,n)*n;
+        float speed=length(tangent);
+        if(speed>1e-6) {
+            tangent/=speed;
+            float jt=min(sqrt(mat_a.x*mat_b.x)*jn,speed/(contact_mass(ra,tangent,ma,ia)+contact_mass(rb,tangent,mb,ib)));
+            vec3 friction=-jt*tangent;
+            va-=ma*friction; vb+=mb*friction;
+            wa-=ia*cross(ra,friction); wb+=ib*cross(rb,friction);
+        }
+    }
+    float shift=max(depth-0.0001,0.0);
+    float move_a=clamp(shift*ma/(ma+mb),max(0.0,shift-room_b),min(shift,room_a));
+    ca-=n*move_a; cb+=n*(shift-move_a);
+    collide_tank(a,ha,mat_a,ca,va,wa);
+    collide_tank(b,hb,mat_b,cb,vb,wb);
+    store_motion(i,ca,va,wa);
+    store_motion(j,cb,vb,wb);
+    return true;
+}
+
+// Sequential impulses: contacts sharing a body see each other's updated velocities.
+void collide_blocks() {
+    for(int sweep=0;sweep<5;sweep++) {
+        bool touched=false;
+        for(uint j=1;j<params.operation.y;j++)
+        for(uint i=0;i<j;i++) {
+            if(resolve_pair(i,j)) touched=true;
+        }
+        if(!touched) break;
     }
 }
 
@@ -220,12 +401,12 @@ vec3 exit_face(vec3 p,vec3 c,vec3 n,float distance,out bool ok) {
     return q-p;
 }
 
-vec3 cube_separation(vec3 p) {
-    float h=cube_rows[3].w,radius=params.extent_radius.w;
+vec3 cube_separation(uint id,vec3 p) {
+    float h=blocks[id].rows[3].w,radius=params.extent_radius.w;
     if (h==0.0) return vec3(0);
-    vec3 c=cube_center();
+    vec3 c=cube_center(id);
     if (any(greaterThan(abs(p-c),vec3(1.733*h+radius)))) return vec3(0);
-    mat3 basis=cube_basis();
+    mat3 basis=cube_basis(id);
     vec3 local=transpose(basis)*(p-c);
     vec3 offset=basis*(local-clamp(local,vec3(-h),vec3(h)));
     float d2=dot(offset,offset);
@@ -243,12 +424,12 @@ vec3 cube_separation(vec3 p) {
     return best;
 }
 
-void react_cube(uint lane) {
+void react_cube(uint id,uint lane) {
     uint count=params.grid_count.w;
-    vec3 c=cube_center(),v=cube_rows[3].xyz,omega=angular_density.xyz;
+    vec3 c=cube_center(id),v=blocks[id].rows[3].xyz,omega=blocks[id].angular_density.xyz;
     vec4 sum=vec4(0); vec3 torque=vec3(0);
     for(uint j=lane;j<count;j+=64u) {
-        vec3 impulse=correction[count+j].xyz;
+        vec3 impulse=contacts[id*count+j].xyz;
         float magnitude=length(impulse);
         if(magnitude<1e-5) continue;
         vec3 n=impulse/magnitude, arm=particles[j].position.xyz-c;
@@ -265,10 +446,10 @@ void react_cube(uint lane) {
         barrier();
     }
     if(lane==0u) {
-        float h=cube_rows[3].w, edge=2.0*h/params.kernel.w;
-        float effective_mass=angular_density.w*edge*edge*edge+forces[0].w;
-        cube_rows[3].xyz-=forces[0].xyz/effective_mass;
-        angular_density.xyz-=(1.5/(h*h))*moments[0].xyz/effective_mass;
+        float h=blocks[id].rows[3].w, edge=2.0*h/params.kernel.w;
+        float effective_mass=blocks[id].angular_density.w*edge*edge*edge+forces[0].w;
+        blocks[id].rows[3].xyz-=forces[0].xyz/effective_mass;
+        blocks[id].angular_density.xyz-=(1.5/(h*h))*moments[0].xyz/effective_mass;
     }
 }
 
@@ -326,7 +507,8 @@ void solve(uint i, bool density_pass) {
                         float strength = a*a*a;
                         if (q<0.5) strength=2.0*strength-1.0;
                         float dt=params.kernel.z;
-                        transport -= dt*dt*params.flow.y*strength*d*inversesqrt(max(r2,1e-12));
+                        if(params.capillary.x==0.0)
+                            transport -= dt*dt*params.flow.y*strength*d*inversesqrt(max(r2,1e-12));
                         transport += dt*params.flow.x*w*inv_rest*(particles[j].velocity.xyz-particles[i].velocity.xyz);
                     }
                 }
@@ -349,17 +531,160 @@ void solve(uint i, bool density_pass) {
         float compression = max(relative_density - 1.0, 0.0);
         lambda[i] = -compression / (gradient_sum_sq + dot(gradient_sum,gradient_sum) + params.dynamics.w/(h*h));
     } else {
+        if(params.operation.x==COHESIVE_DELTA && params.capillary.x>0.0)
+            transport+=params.kernel.z*params.kernel.z*interface_samples[i].acceleration.xyz;
         shift += own_lambda * wall_gradient + transport;
         float limit = 0.3 * params.kernel.w;
         correction[i].xyz = shift * min(1.0, limit / max(length(shift), 1e-8));
     }
 }
 
+// Blank, Nair & Pöschel (JFM 2024), sections 5 and 6. Liquid is incompressible
+// here, so the quadrature volume m/rho is the rest lattice volume for every sample.
+const uint RAW_NORMALS=13u, SMOOTH_NORMALS=14u, CAPILLARY_FORCE=15u;
+vec2 wendland(float distance, float reach) {
+    float q=distance/reach, t=1.0-q;
+    float scale=3.342253805*pow(params.kernel.w/reach,3.0); // 21/(2*pi) * V/R^3
+    return scale*t*t*t*vec2(t*(1.0+4.0*q),20.0/(reach*reach));
+}
+
+vec3 nearest_glass(vec3 p, out float gap) {
+    gap=p.y; vec3 n=vec3(0,1,0);
+    for(int a=0;a<3;a+=2) {
+        float far=params.extent_radius[a]-p[a];
+        if(min(p[a],far)<gap) {
+            gap=min(p[a],far); n=vec3(0); n[a]=p[a]<far ? 1.0 : -1.0;
+        }
+    }
+    return n;
+}
+
+void capillary_pass(uint i,uint pass) {
+    vec3 p=predicted[i].xyz;
+    float R=params.capillary.w, spacing=params.kernel.w;
+    float theta=params.capillary.y, wall_gap;
+    vec3 wall=nearest_glass(p,wall_gap);
+    bool wet=theta<=1.570797;
+    vec4 sample_i=pass==CAPILLARY_FORCE ? interface_samples[i].normal_delta : vec4(0);
+    vec3 n=sample_i.xyz;
+    if(pass==CAPILLARY_FORCE && dot(n,n)<0.5) {
+        interface_samples[i].acceleration=vec4(0); return;
+    }
+    vec3 sum=vec3(0), liquid_gradient=vec3(0), exposed_gradient=vec3(0);
+    float weights=0.0, active_weights=0.0;
+    mat3 moment=mat3(0), difference=mat3(0);
+    ivec3 lo=cell_of(p-R), hi=cell_of(p+R);
+    for(int z=lo.z;z<=hi.z;z++) for(int y=lo.y;y<=hi.y;y++) for(int x=lo.x;x<=hi.x;x++) {
+        uint j=head[cell_index(ivec3(x,y,z))];
+        while(j!=EMPTY) {
+            vec3 b=predicted[j].xyz-p;
+            float r2=dot(b,b);
+            if(r2<R*R) {
+                vec2 w=wendland(sqrt(r2),R);
+                vec3 grad=w.y*b;
+                weights+=w.x;
+                if(pass==RAW_NORMALS) sum-=grad;
+                else if(pass==SMOOTH_NORMALS) {
+                    sum+=w.x*interface_samples[j].raw.xyz;
+                    if(!wet) exposed_gradient+=w.x*interface_samples[j].acceleration.xyz;
+                }
+                else {
+                    moment+=outerProduct(b,grad);
+                    vec3 nb=interface_samples[j].normal_delta.xyz;
+                    if(dot(nb,nb)>0.5) {
+                        difference+=outerProduct(nb-n,grad);
+                        active_weights+=w.x;
+                    }
+                }
+            }
+            j=link[j];
+        }
+    }
+
+    // Virtual solid samples are cell centred on the exterior of each actual pane.
+    // Enumerate their union once, including at tank edges. The top is open.
+    liquid_gradient=sum;
+    if(wall_gap<R && (pass==RAW_NORMALS || (pass==CAPILLARY_FORCE && wet))) {
+        ivec3 first=ivec3(ceil((p-R)/spacing-0.5)), last=ivec3(floor((p+R)/spacing-0.5));
+        vec3 tangent=n-wall*dot(n,wall);
+        vec3 ns=length(tangent)>1e-5 ? normalize(tangent)*sin(params.capillary.z)+wall*cos(params.capillary.z) : n;
+        for(int z=first.z;z<=last.z;z++) for(int y=first.y;y<=last.y;y++) for(int x=first.x;x<=last.x;x++) {
+            vec3 pos=(vec3(x,y,z)+0.5)*spacing;
+            if(pos.y>=0.0 && all(greaterThanEqual(pos.xz,vec2(0))) &&
+               all(lessThan(pos.xz,params.extent_radius.xz))) continue;
+            vec3 b=pos-p;
+            float r2=dot(b,b);
+            if(r2>=R*R) continue;
+            vec2 w=wendland(sqrt(r2),R);
+            vec3 grad=w.y*b;
+            if(pass==RAW_NORMALS) {sum-=grad; weights+=w.x;}
+            else {
+                moment+=outerProduct(b,grad);
+                // Section 6.3 falls back to the ordinary curvature for an
+                // under-supported thin film, without the solid normal extension.
+                if(dot(-b,n)>=0.0 && (theta>0.5236 || interface_samples[i].raw.w>=0.6)) {
+                    difference+=outerProduct(ns-n,grad);
+                    active_weights+=w.x;
+                }
+            }
+        }
+    }
+    if(pass==RAW_NORMALS) {
+        interface_samples[i].raw=vec4(wet ? sum : liquid_gradient,weights);
+        // Scratch until curvature is evaluated. This all-phase normal detects
+        // exposure to air even when the liquid-only normal sees a flat substrate.
+        interface_samples[i].acceleration=vec4(sum,0);
+    } else if(pass==SMOOTH_NORMALS) {
+        vec3 smooth_n=sum/max(weights,1e-6);
+        float mag=length(smooth_n);
+        n=vec3(0);
+        bool exposed=wet || length(exposed_gradient)>weights*0.4/R;
+        if(mag>0.4/R && exposed) {
+            n=smooth_n/mag;
+            float c=dot(n,wall);
+            vec3 tangent=n-c*wall;
+            // First virtual wall sample lies half a spacing behind the physical plane.
+            float blend=clamp((wall_gap-0.5*spacing)/R,0.0,1.0);
+            if(blend<1.0 && abs(c)<0.995) {
+                // n points from liquid into air; wall points from solid into liquid.
+                // Their scalar product on a spherical cap is cos(theta), measured through liquid.
+                vec3 desired=normalize(tangent)*sin(theta)+wall*cos(theta);
+                n=normalize(mix(desired,n,blend));
+            }
+        }
+        interface_samples[i].normal_delta=vec4(n,length(interface_samples[i].raw.xyz));
+    } else {
+        vec3 force=vec3(0);
+        if(determinant(moment)>1e-5 && active_weights>1e-4) {
+            mat3 derivative=difference*inverse(moment);
+            float curvature=-0.5*(derivative[0][0]+derivative[1][1]+derivative[2][2]);
+            force=(1.0+1.0/active_weights)*params.capillary.x*curvature*n*sample_i.w;
+        }
+        interface_samples[i].acceleration=vec4(force,0);
+    }
+}
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
     uint pass = params.operation.x;
-    if (pass == MOVE_CUBE) { move_cube(gl_LocalInvocationID.x); return; }
-    if (pass == REACT_CUBE) { react_cube(gl_LocalInvocationID.x); return; }
+    uint body_count = params.operation.y;
+    if (pass == PICK_CUBE) {
+        if (i==0u) {
+            local_hit_depth = vec4(0);
+            for (uint id=0; id<body_count; ++id) test_pick(id);
+        }
+        return;
+    }
+    if (pass == MOVE_CUBE) { move_cube(gl_WorkGroupID.x,gl_LocalInvocationID.x); return; }
+    if (pass == REACT_CUBE) { react_cube(gl_WorkGroupID.x,gl_LocalInvocationID.x); return; }
+    if (pass == COLLIDE_BLOCKS) { if (i==0u) collide_blocks(); return; }
+    if (pass == DRAW_BLOCKS) {
+        if (i<body_count) {
+            for (uint r=0; r<3; ++r) render_rows[4*i+r] = blocks[i].rows[r];
+            render_rows[4*i+3] = vec4(blocks[i].rows[3].xyz,blocks[i].contact_properties.z);
+        }
+        return;
+    }
     if (pass == CLEAR_GRID) {
         if (i < params.grid_count.x * params.grid_count.y * params.grid_count.z) head[i] = EMPTY;
         return;
@@ -372,27 +697,36 @@ void main() {
         vec3 p = particles[i].position.xyz;
         vec3 v = glass_velocity(p, particles[i].velocity.xyz + vec3(0,-params.dynamics.x,0)*dt, dt);
         p = in_tank(p + dt*v);
-        vec3 push = cube_separation(p);
-        correction[params.grid_count.w+i] = vec4(push,0);
-        predicted[i] = vec4(p+push,1);
+        for (uint id=0; id<body_count; ++id) {
+            vec3 push = cube_separation(id,p);
+            contacts[id*params.grid_count.w+i] = vec4(push,0);
+            p += push;
+        }
+        predicted[i] = vec4(p,1);
     } else if (pass == BUILD_GRID) {
         link[i] = atomicExchange(head[cell_index(cell_of(predicted[i].xyz))], i);
+    } else if (pass >= 13u && pass <= 15u) {
+        capillary_pass(i,pass);
     } else if (pass == DENSITY || pass == DELTA || pass == COHESIVE_DELTA) {
         solve(i, pass == DENSITY);
     } else if (pass == APPLY) {
         vec3 p = in_tank(predicted[i].xyz + correction[i].xyz);
-        vec3 push = cube_separation(p);
-        predicted[i].xyz = p + push;
-        correction[params.grid_count.w+i].xyz += push;
+        for (uint id=0; id<body_count; ++id) {
+            vec3 push = cube_separation(id,p);
+            contacts[id*params.grid_count.w+i].xyz += push;
+            p += push;
+        }
+        predicted[i].xyz = p;
     } else if (pass == COMMIT) {
         vec3 v = (predicted[i].xyz - particles[i].position.xyz) / dt;
-        if (cube_rows[3].w > 0.0) {
+        for (uint id=0; id<body_count; ++id) {
             // A trapped particle can need a large geometric correction. Limit the kinetic kick.
-            vec3 contact = correction[params.grid_count.w+i].xyz / dt;
-            float limit = 1.5 + length(cube_rows[3].xyz) + length(particles[i].velocity.xyz);
+            uint slot = id*params.grid_count.w+i;
+            vec3 contact = contacts[slot].xyz / dt;
+            float limit = 1.5 + length(blocks[id].rows[3].xyz) + length(particles[i].velocity.xyz);
             vec3 impulse = contact * min(1.0, limit/max(length(contact),1e-7));
             v += impulse-contact;
-            correction[params.grid_count.w+i].xyz = impulse;
+            contacts[slot].xyz = impulse;
         }
         particles[i].velocity = vec4(v * params.dynamics.y, 0);
         particles[i].position = predicted[i];

@@ -2,7 +2,7 @@
 #version 450
 layout(local_size_x=64) in;
 struct Particle { vec4 position; vec4 velocity; };
-layout(set=0,binding=0,std430) readonly restrict buffer State { vec4 body_header[3]; Particle particles[]; };
+layout(set=0,binding=0,std430) readonly restrict buffer State { Particle particles[]; };
 layout(set=0,binding=1,std430) restrict buffer Neighbors { uint grid[]; }; // cell heads then one link per particle
 struct Kernel { vec4 center_weight; vec4 extent; vec4 row0; vec4 row1; vec4 row2; };
 layout(set=0,binding=2,std430) restrict buffer Shapes { Kernel shapes[]; };
@@ -13,7 +13,7 @@ layout(push_constant,std430) uniform Params {
     ivec4 volume_pass;  // density lattice dimensions and operation
     vec4 tank;          // tank dimensions and rest spacing
     vec4 fit;           // fit reach in spacings, rim stretch, rim smoothing
-    vec4 support;       // isolated and connected support radii (in spacings)
+    vec4 support;       // isolated and connected support radii (in spacings), spray scale
 } pc;
 const float fixed_point=65536.0;
 int flatten(ivec3 p,ivec3 dims) { return p.x+dims.x*(p.y+dims.y*p.z); }
@@ -27,6 +27,8 @@ void fit_kernel(uint i) {
     vec3 p=particles[i].position.xyz;
     ivec3 c=cell(p);
     float d=pc.tank.w, weight=1.0, near_weight=0.0, strongest=0.0;
+    const float spray_reach=2.65; // Within even the minimum neighborhood search radius.
+    float nearest2=spray_reach*spray_reach;
     vec3 mean=vec3(0);
     mat3 moment=mat3(0.0);
     for(int z=max(c.z-1,0);z<=min(c.z+1,pc.grid_count.z-1);z++)
@@ -38,7 +40,8 @@ void fit_kernel(uint i) {
             vec3 v=(particles[j].position.xyz-p)/d;
             float r2=dot(v,v), q2=r2/(pc.fit.x*pc.fit.x);
             if(i!=j && q2<1.0) {
-                float near=max(0.0,1.0-r2/(2.65*2.65));
+                nearest2=min(nearest2,r2);
+                float near=max(0.0,1.0-r2/(spray_reach*spray_reach));
                 near_weight+=near*near;
                 // Downweight distant samples moving away from this water sheet.
                 vec3 dv=particles[j].velocity.xyz-particles[i].velocity.xyz;
@@ -65,8 +68,16 @@ void fit_kernel(uint i) {
     vec3 center=p+d*mix(0.46*connected,pc.fit.z,rim)*mean;
     // Fade the normal component of the center shift smoothly next to each wall.
     center=mix(p,center,smoothstep(vec3(0.65*d),vec3(1.5*d),min(p,pc.tank.xyz-p)));
-    mat3 metric=inverse(squared);
     float amplitude=1.5666815*d*d*d*inversesqrt(determinant(squared)); // normalized 3D Poly6
+    // Shrink only the optical footprint. Keeping its peak avoids a brighter, denser bead.
+    // Hash the persistent particle index so the size follows the drop across voxels.
+    uint seed=i*747796405u+2891336453u;
+    uint bits=((seed>>((seed>>28u)+4u))^seed)*277803737u;
+    float variation=float((bits>>22u)^bits)/4294967295.0;
+    float isolation=smoothstep(1.8*1.8,spray_reach*spray_reach,nearest2);
+    float scale=1.0-isolation*(1.0-pc.support.z)*mix(0.75,1.25,variation);
+    squared*=scale*scale;
+    mat3 metric=inverse(squared);
     shapes[i]=Kernel(vec4(center,amplitude),vec4(sqrt(vec3(squared[0][0],squared[1][1],squared[2][2])),0),
                      vec4(metric[0],0),vec4(metric[1],0),vec4(metric[2],0));
 }
@@ -93,9 +104,13 @@ void scatter_kernel(uint i,uint lane) {
 }
 
 void main() {
-    uint i=gl_GlobalInvocationID.x;
+    uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    uint i=group*64u+gl_LocalInvocationIndex;
     int pass=pc.volume_pass.w;
-    if(pass==2) { scatter_kernel(gl_WorkGroupID.x,gl_LocalInvocationIndex); return; }
+    if(pass==2) {
+        if(group<uint(pc.grid_count.w)) scatter_kernel(group,gl_LocalInvocationIndex);
+        return;
+    }
     if(pass==3) {
         ivec3 n=pc.volume_pass.xyz;
         if(i>=n.x*n.y*n.z) return;

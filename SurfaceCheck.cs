@@ -145,8 +145,12 @@ internal static class SurfaceCheck
         float underwater=Difference(steel,steelDry,At(steel,new Vector3(c[3],c[7],c[11])));
         if(underwater<0.015f) throw new InvalidOperationException($"水下方块未获得水色 {underwater:F4}");
         // Render after camera orbit, zoom and viewport reallocation.
+        using var press=new InputEventMouseButton{Pressed=true,ButtonIndex=MouseButton.Right};
+        scene._UnhandledInput(press);
         using var orbit=new InputEventMouseMotion{Relative=new Vector2(110,45),ButtonMask=MouseButtonMask.Right};
-        scene._UnhandledInput(orbit);
+        scene._Input(orbit);
+        using var release=new InputEventMouseButton{ButtonIndex=MouseButton.Right};
+        scene._Input(release);
         using var zoom=new InputEventMouseButton{Pressed=true,ButtonIndex=MouseButton.WheelUp};
         scene._UnhandledInput(zoom);
         var window=scene.GetWindow();
@@ -221,8 +225,54 @@ internal static class SurfaceCheck
         if(before.Center[0]>0.02f || before.Center[2]<0.025f || after.Center[0]<0.025f ||
            after.Center[1]>0.01f || after.Center[2]>0.01f || after.End.Min()<0.018f)
             throw new InvalidOperationException("水桥、独立飞滴或断开后的空气间隙未正确显示");
+        await CheckSpray(scene,shot,dry);
         scene.ResetTank();
         GD.Print("DROPS_OK attraction/beyond_range/neck_formation/neck_rupture/isolated_drops");
+    }
+
+    // Track the two separated drops from CheckDrops as they fall across the density lattice.
+    private static async Task CheckSpray(DamBreak scene,Func<string?,Task<Image>> shot,Image dry)
+    {
+        var settings=DamBreak.SessionSettings;
+        var camera=scene.GetViewport().GetCamera3D();
+        var viewportSize=scene.GetViewport().GetVisibleRect().Size;
+        int Diameter(Image image,float[] state,int particle)
+        {
+            int i=particle*8;
+            var p=new Vector3(state[i],state[i+1],state[i+2]);
+            Vector2 project(Vector3 point) => camera.UnprojectPosition(point)/viewportSize*image.GetSize();
+            var center=(Vector2I)project(p).Floor();
+            int reach=Mathf.CeilToInt(project(p).DistanceTo(project(p+camera.GlobalBasis.X*scene.Grid.Spacing)));
+            int left=reach+1,right=-reach-1;
+            for(int y=-reach;y<=reach;y++)
+            for(int x=-reach;x<=reach;x++) {
+                if(Difference(image,dry,center+new Vector2I(x,y),0)<0.012f) continue;
+                left=Math.Min(left,x); right=Math.Max(right,x);
+            }
+            return Math.Max(0,right-left+1);
+        }
+        scene.ApplySettings(settings.With(WaterSettings.SprayScale,1));
+        var state=await scene.ReadParticles();
+        using var original=await shot(null);
+        int[] baseline={Diameter(original,state,2),Diameter(original,state,3)};
+        scene.ApplySettings(settings);
+        int[] previous=new int[2];
+        int min=int.MaxValue,max=0,jump=0;
+        for(int frame=0;frame<16;frame++) {
+            if(frame>0) { scene.Advance(1); state=await scene.ReadParticles(); }
+            using var image=await shot(null);
+            for(int drop=0;drop<2;drop++) {
+                int width=Diameter(image,state,drop+2);
+                if(frame==0 && (width>=baseline[drop] || width<0.4f*baseline[drop]))
+                    throw new InvalidOperationException($"孤立飞滴的尺寸异常，原宽 {baseline[drop]} px，当前 {width} px");
+                if(frame>0) jump=Math.Max(jump,Math.Abs(width-previous[drop]));
+                previous[drop]=width;
+                min=Math.Min(min,width); max=Math.Max(max,width);
+            }
+        }
+        if(min<2 || jump>Math.Max(2,Mathf.CeilToInt(baseline.Max()*0.22f)))
+            throw new InvalidOperationException($"飞滴运动时轮廓消失或突变，宽 {min}–{max} px，最大跳变 {jump} px");
+        GD.Print($"SPRAY_OK frames=16 baseline_px={string.Join(",",baseline)} spray_px={min}..{max} max_change_px={jump}");
     }
 
     private static async Task CheckParticleColors(DamBreak scene, float[] initial,

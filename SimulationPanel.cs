@@ -5,6 +5,7 @@ using System.Collections.Generic;
 internal sealed class SimulationPanel
 {
     private readonly Label _status, _time;
+    private readonly Label _waterCount, _waterHint;
     private readonly Button _play, _step, _throw;
     private readonly Button[] _materials = new Button[3];
     private readonly Button _display;
@@ -28,6 +29,11 @@ internal sealed class SimulationPanel
         parent.AddChild(canvas);
         canvas.AddChild(_menu);
         _menu.Initialize(!parent.VerificationControlsClock);
+        _waterHint=Text("",15,"e4f5f2");
+        canvas.AddChild(_waterHint);
+        _waterHint.SetAnchorsAndOffsetsPreset(Control.LayoutPreset.TopWide);
+        _waterHint.OffsetTop=14;
+        _waterHint.HorizontalAlignment=HorizontalAlignment.Center;
         var header = new HBoxContainer();
         _menu.Content.AddChild(header);
         _back = ButtonFor("‹", ShowHome, false);
@@ -82,7 +88,12 @@ internal sealed class SimulationPanel
         simulation.AddChild(_play);
         simulation.AddChild(_step);
         simulation.AddChild(ButtonFor("复位  R",parent.ResetTank,false));
-        simulation.AddChild(Text($"{parent.Grid.Count:N0} 颗粒子  ·  90 Hz", 13, "a8bbc3"));
+        var addWater=ButtonFor("放入一团水  G",parent.ToggleWaterPlacement,true);
+        addWater.Name="AddWater";
+        simulation.AddChild(addWater);
+        _waterCount=Text("",13,"a8bbc3");
+        simulation.AddChild(_waterCount);
+        WaterCount(parent.Grid.Count);
 
         scenes.AddChild(Text("液体",13,"a8bbc3"));
         _liquid.AddThemeFontOverride("font",_font);
@@ -113,11 +124,12 @@ internal sealed class SimulationPanel
             blocks.AddChild(button);
             _materials[index] = button;
         }
-        _throw = ButtonFor("投方块  B", () => parent.ThrowCube(), true);
+        _throw = ButtonFor("放置方块  B", parent.TogglePlacement, true);
         blocks.AddChild(_throw);
-        blocks.AddChild(Text("左键点水箱可指定落点", 13, "a8bbc3"));
+        blocks.AddChild(Text("左键确认放置 · Esc 取消", 13, "a8bbc3"));
+        blocks.AddChild(Text("按住方块表面即可拖动", 13, "a8bbc3"));
 
-        _menu.Opening = ShowHome;
+        _menu.Opening = () => { parent.CancelInteraction(); ShowHome(); };
         ShowHome();
     }
 
@@ -137,6 +149,9 @@ internal sealed class SimulationPanel
         else ShowHome();
         return true;
     }
+    public void Close() => _menu.Close();
+    public void WaterCount(int count) => _waterCount.Text=$"{count:N0} 颗粒子  ·  90 Hz";
+    public void WaterHint(string message) => _waterHint.Text=message;
 
     private void BuildParticleColors(Action<int, Vector2, GradientTexture1D> setColor)
     {
