@@ -111,7 +111,7 @@ internal sealed class SimulationPanel
         _display.Name = "WaterDisplay";
         view.AddChild(_display);
         _style = ButtonFor("", parent.ToggleWaterStyle, false);
-        ShowWaterStyle(false);
+        ShowWaterStyle(parent.ToonWater);
         view.AddChild(_style);
         view.AddChild(_particleColors);
         BuildParticleColors(setParticleColor);

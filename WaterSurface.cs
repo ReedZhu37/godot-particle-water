@@ -16,7 +16,7 @@ internal partial class WaterSurface : CompositorEffect
     private Vector2I _size;
     private bool _failed;
     private float _spacing;
-    internal volatile bool Toon;
+    internal volatile bool Toon = true;
     internal volatile float SimulationTime;
     internal WaterSettings Settings { get; set; } = WaterSettings.Defaults;
     public Action<string>? Failed { get; set; }

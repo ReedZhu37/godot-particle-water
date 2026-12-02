@@ -194,9 +194,9 @@ internal static class SurfaceCheck
         async Task Pair(string name, bool checkState = false)
         {
             var before = checkState ? await scene.ReadParticles() : null;
-            using var natural = await Capture(name + "-natural");
-            SwitchStyle();
             using var toon = await Capture(name + "-toon");
+            SwitchStyle();
+            using var natural = await Capture(name + "-natural");
             SwitchStyle();
             if (before == null) return;
             using var restored = await Capture(name + "-restored");
@@ -205,12 +205,14 @@ internal static class SurfaceCheck
             Vector2 scale = (Vector2)natural.GetSize() / viewport.GetVisibleRect().Size;
             float waterDelta = Difference(natural, toon, (Vector2I)(wet * scale));
             float airDelta = Difference(natural, toon, (Vector2I)(air * scale));
-            if (waterDelta < 0.06f || airDelta > 0.01f || Difference(natural, restored, (Vector2I)(wet * scale)) > 0.01f
+            if (waterDelta < 0.06f || airDelta > 0.01f || Difference(toon, restored, (Vector2I)(wet * scale)) > 0.01f
                 || !before.SequenceEqual(await scene.ReadParticles()))
                 throw new InvalidOperationException($"动画水面切换异常 wet={waterDelta:F3} air={airDelta:F3}");
             GD.Print($"TOON_SWITCH_OK wet={waterDelta:F3} air={airDelta:F3} particles={before.Length / 8}");
         }
 
+        if (!scene.SurfaceVisible || !scene.ToonWater)
+            throw new InvalidOperationException("启动时应显示动画水面");
         if (entryStudy)
         {
             await StudyPineEntry(scene, Capture);
@@ -232,7 +234,6 @@ internal static class SurfaceCheck
             await Pair($"block-{step:000}");
             if (step == 72 && dir != null)
             {
-                SwitchStyle();
                 var water = (WaterSurface)viewport.GetCamera3D().Compositor.CompositorEffects[0];
                 var original = water.Settings;
                 RenderingServer.CallOnRenderThread(Callable.From(() => {
@@ -241,7 +242,6 @@ internal static class SurfaceCheck
                 using var before = await Capture("block-072-before-strokes");
                 RenderingServer.CallOnRenderThread(Callable.From(() => { water.Settings = original; }));
                 using var after = await Capture("block-072-after-strokes");
-                SwitchStyle();
             }
         }
         scene.ResetTank();
@@ -258,7 +258,6 @@ internal static class SurfaceCheck
         var plain = full.With(WaterSettings.SurfaceStrokes, 0f).With(WaterSettings.Glint, 0f);
         void SetAppearance(WaterSettings settings) =>
             RenderingServer.CallOnRenderThread(Callable.From(() => { water.Settings = settings; }));
-        scene.ToggleWaterStyle();
         try
         {
             foreach (int step in new[] { 60, 72, 78, 84, 90, 96, 108, 120, 144, 180 })
@@ -284,7 +283,6 @@ internal static class SurfaceCheck
         {
             SetAppearance(full);
             if (!scene.SurfaceVisible) scene.ToggleSurface();
-            scene.ToggleWaterStyle();
             scene.ResetTank();
         }
     }

@@ -24,6 +24,7 @@ public partial class DamBreak : Node3D
     private int _waterGeneration;
     private double _accumulator;
     internal bool SurfaceVisible { get; private set; } = true;
+    internal bool ToonWater => _view.Water.Toon;
     private bool _surfaceAvailable = true;
     internal BlockMaterial NextMaterial { get; private set; } = BlockMaterial.Pine;
     internal bool VerificationControlsClock { get; set; }
