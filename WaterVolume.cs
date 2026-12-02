@@ -32,7 +32,7 @@ internal sealed class WaterVolume
         using var view=new RDTextureView();
         _field=Checked(rd.TextureCreate(format,view));
         var uniforms=new Godot.Collections.Array<RDUniform>();
-        foreach(var rid in new[]{solver.ParticleState,_neighbors,_shapes,_sum,_field}) {
+        foreach(var rid in new[]{solver.ParticleState,_neighbors,_shapes,_sum,_field,solver.ParticleIds}) {
             using var u=new RDUniform { Binding=uniforms.Count,UniformType=rid==_field ? RD.UniformType.Image : RD.UniformType.StorageBuffer };
             u.AddId(rid); uniforms.Add(u);
         }

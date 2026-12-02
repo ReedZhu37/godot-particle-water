@@ -32,7 +32,7 @@ internal sealed class ParticleSolver
     public const float GateX = 1.92f;
     public const float CubeHalf = 0.43f;
     private const int BodyBytes = 7 * 16; // Three transform rows, velocity/size, spin/density, hydro, contact/material.
-    private enum Pass { Predict, ClearGrid, BuildGrid, Density, Delta, Apply, Commit, Draw, MoveCube, ReactCube, CohesiveDelta, SeedPrediction, PickCube, RawNormals, SmoothNormals, CapillaryForce, CollideBlocks, DrawBlocks }
+    private enum Pass { Predict, ClearGrid, BuildGrid, Density, Delta, Apply, Commit, Draw, MoveCube, ReactCube, CohesiveDelta, SeedPrediction, PickCube, RawNormals, SmoothNormals, CapillaryForce, CollideBlocks, DrawBlocks, CountCells, AllocateCells, GatherParticles }
 
     private readonly Vector3I _grid;
     private readonly List<Rid> _owned = new();
@@ -43,7 +43,13 @@ internal sealed class ParticleSolver
     private RD _rd = null!;
     private Rid _shader, _pipeline, _set, _state, _bodies, _contacts, _grab;
     private Rid[] _resources = null!;
-    internal Rid ParticleState => _state;
+    // The public snapshot keeps insertion order. The working state groups nearby particles
+    // so neighboring GPU lanes can reuse the same cells during solver and surface passes.
+    private Rid _workingState, _particleIds, _sortCells;
+    private int _sortCellCount, _stepsSinceSort;
+    private const int SortInterval = 12;
+    internal Rid ParticleState => _workingState;
+    internal Rid ParticleIds => _particleIds;
     internal ulong Revision { get; private set; }
 
     public ParticleSolver(WaterSettings settings, float[]? verificationSeed=null, float sampleSpacing=0)
@@ -126,8 +132,13 @@ internal sealed class ParticleSolver
         Rid Buffer(int bytes) => Own(_rd.StorageBufferCreate((uint)bytes));
         var transforms = RenderingServer.MultimeshGetBufferRdRid(multiMesh);
         _grab = Buffer(64); // Cursor ray, local hit/depth and selected body index.
-        _resources = new Rid[] { _state, Buffer(capacity*16), Buffer(capacity*4), Buffer(capacity*16),
-            Buffer(_grid.X*_grid.Y*_grid.Z*4), Buffer(capacity*4), transforms, default, _grab, Buffer(capacity*48), default, default };
+        _workingState = Buffer(capacity * 32);
+        _particleIds = Buffer(capacity * 4);
+        var sortGrid = (_grid + Vector3I.One) / 2;
+        _sortCellCount = sortGrid.X * sortGrid.Y * sortGrid.Z;
+        _sortCells = Buffer((_sortCellCount + 1) * 4);
+        _resources = new Rid[] { _workingState, Buffer(capacity*16), Buffer(capacity*4), Buffer(capacity*16),
+            Buffer(_grid.X*_grid.Y*_grid.Z*4), Buffer(capacity*4), transforms, default, _grab, Buffer(capacity*48), default, default, _state, _particleIds, _sortCells };
         ResizeBlocks(cubeMesh,TankView.InitialBlockCapacity);
         ApplySettings(_settings);
         Reset();
@@ -324,9 +335,32 @@ internal sealed class ParticleSolver
 
     public void Advance(int steps)
     {
+        // Verification and replay can submit more steps than a live frame.
+        do
+        {
+            bool sort = steps == 0 || _stepsSinceSort == SortInterval;
+            if (sort) _stepsSinceSort = 0;
+            int batch = Math.Min(steps, SortInterval - _stepsSinceSort);
+            AdvanceBatch(batch, sort);
+            _stepsSinceSort += batch;
+            steps -= batch;
+        } while (steps > 0);
+        Revision++;
+    }
+
+    private void AdvanceBatch(int steps, bool sort)
+    {
+        if (sort)
+            _rd.BufferClear(_sortCells, 0, (uint)((_sortCellCount + 1) * sizeof(uint)));
         long list = _rd.ComputeListBegin();
         _rd.ComputeListBindComputePipeline(list, _pipeline);
         _rd.ComputeListBindUniformSet(list, _set, 0);
+        if (sort)
+        {
+            Dispatch(list, Pass.CountCells);
+            Dispatch(list, Pass.AllocateCells);
+            Dispatch(list, Pass.GatherParticles);
+        }
         if (steps == 0)
         {
             // A restored snapshot also needs a density estimate while the clock is stopped.
@@ -360,13 +394,13 @@ internal sealed class ParticleSolver
         if (_materials.Count > 0) Dispatch(list, Pass.DrawBlocks);
         Dispatch(list, Pass.Draw);
         _rd.ComputeListEnd();
-        Revision++;
     }
 
     private void Dispatch(long list, Pass pass)
     {
         var args = _constants[(int)pass];
         int items = pass switch {
+            Pass.AllocateCells => _sortCellCount,
             Pass.ClearGrid => _grid.X * _grid.Y * _grid.Z,
             Pass.MoveCube or Pass.ReactCube => 64 * _materials.Count,
             Pass.PickCube or Pass.CollideBlocks => 1,

@@ -28,6 +28,9 @@ struct Block {
 };
 layout(set = 0, binding = 10, std430) restrict buffer Blocks { Block blocks[]; };
 layout(set = 0, binding = 11, std430) restrict buffer Contacts { vec4 contacts[]; };
+layout(set = 0, binding = 12, std430) restrict buffer InsertionOrder { Particle canonical[]; };
+layout(set = 0, binding = 13, std430) restrict buffer ParticleIds { uint particle_ids[]; };
+layout(set = 0, binding = 14, std430) restrict buffer SortCells { uint next_slot; uint cell_slots[]; };
 layout(push_constant, std430) uniform Parameters {
     uvec4 grid_count;    // grid dimensions and number of particles
     vec4 extent_radius;  // tank dimensions and particle collision radius
@@ -44,6 +47,7 @@ const uint COHESIVE_DELTA = 10u;
 const uint SEED_PREDICTION = 11u;
 const uint PICK_CUBE = 12u;
 const uint COLLIDE_BLOCKS = 16u, DRAW_BLOCKS = 17u;
+const uint COUNT_CELLS = 18u, ALLOCATE_CELLS = 19u, GATHER_PARTICLES = 20u;
 const uint EMPTY = 0xffffffffu;
 const uint PREDICT = 0u, CLEAR_GRID = 1u, BUILD_GRID = 2u, DENSITY = 3u,
            DELTA = 4u, APPLY = 5u, COMMIT = 6u, DRAW = 7u, MOVE_CUBE = 8u, REACT_CUBE = 9u;
@@ -664,9 +668,31 @@ void capillary_pass(uint i,uint pass) {
     }
 }
 
+// Counting sort into spatial buckets. Each occupied cell reserves one contiguous range.
+void sort_particles(uint i, uint pass) {
+    uvec3 dims=(params.grid_count.xyz+1u)/2u;
+    if (pass==ALLOCATE_CELLS) {
+        if (i>=dims.x*dims.y*dims.z) return;
+        uint size=cell_slots[i];
+        if (size>0u) cell_slots[i]=atomicAdd(next_slot,size);
+        return;
+    }
+    if (i>=params.grid_count.w) return;
+    uvec3 cell=uvec3(cell_of(canonical[i].position.xyz))/2u;
+    uint key=cell.x+dims.x*(cell.y+dims.y*cell.z);
+    if (pass==COUNT_CELLS) {
+        atomicAdd(cell_slots[key],1u);
+    } else {
+        uint slot=atomicAdd(cell_slots[key],1u);
+        particles[slot]=canonical[i];
+        particle_ids[slot]=i;
+    }
+}
+
 void main() {
     uint i = gl_GlobalInvocationID.x;
     uint pass = params.operation.x;
+    if (pass>=COUNT_CELLS && pass<=GATHER_PARTICLES) { sort_particles(i,pass); return; }
     uint body_count = params.operation.y;
     if (pass == PICK_CUBE) {
         if (i==0u) {
@@ -731,12 +757,14 @@ void main() {
         particles[i].velocity = vec4(v * params.dynamics.y, 0);
         particles[i].position = predicted[i];
     } else if (pass == DRAW) {
+        uint id=particle_ids[i];
+        canonical[id]=particles[i];
         vec3 p = particles[i].position.xyz;
         // Three transform rows followed by INSTANCE_CUSTOM for the particle shader.
         vec3 v = particles[i].velocity.xyz;
-        rows[4u*i] = vec4(1,0,0,p.x);
-        rows[4u*i+1u] = vec4(0,1,0,p.y);
-        rows[4u*i+2u] = vec4(0,0,1,p.z);
-        rows[4u*i+3u] = vec4(length(v), v.y, correction[i].w, 0);
+        rows[4u*id] = vec4(1,0,0,p.x);
+        rows[4u*id+1u] = vec4(0,1,0,p.y);
+        rows[4u*id+2u] = vec4(0,0,1,p.z);
+        rows[4u*id+3u] = vec4(length(v), v.y, correction[i].w, 0);
     }
 }

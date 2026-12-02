@@ -8,6 +8,7 @@ struct Kernel { vec4 center_weight; vec4 extent; vec4 row0; vec4 row1; vec4 row2
 layout(set=0,binding=2,std430) restrict buffer Shapes { Kernel shapes[]; };
 layout(set=0,binding=3,std430) restrict buffer Sum { uint density[]; };
 layout(set=0,binding=4,r32f) uniform writeonly restrict image3D field;
+layout(set=0,binding=5,std430) readonly restrict buffer ParticleIds { uint particle_ids[]; };
 layout(push_constant,std430) uniform Params {
     ivec4 grid_count;   // neighbor grid dimensions and particle count
     ivec4 volume_pass;  // density lattice dimensions and operation
@@ -71,7 +72,7 @@ void fit_kernel(uint i) {
     float amplitude=1.5666815*d*d*d*inversesqrt(determinant(squared)); // normalized 3D Poly6
     // Shrink only the optical footprint. Keeping its peak avoids a brighter, denser bead.
     // Hash the persistent particle index so the size follows the drop across voxels.
-    uint seed=i*747796405u+2891336453u;
+    uint seed=particle_ids[i]*747796405u+2891336453u;
     uint bits=((seed>>((seed>>28u)+4u))^seed)*277803737u;
     float variation=float((bits>>22u)^bits)/4294967295.0;
     float isolation=smoothstep(1.8*1.8,spray_reach*spray_reach,nearest2);
