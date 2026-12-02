@@ -56,7 +56,7 @@ public partial class DamBreak : Node3D
         bool dropStudy=angleStudy && !args.Contains("--basin");
         float sampleSpacing=dropStudy ? (args.Contains("--fine") ? 0.04f : 0.08f) : 0;
         _solver=new ParticleSolver(SessionSettings, dropStudy ? ContactAngleCheck.SphericalCap(sampleSpacing,90) : null,sampleSpacing);
-        _checking = angleStudy || args.Contains("--verify") || args.Contains("--verify-surface") || args.Contains("--verify-blocks");
+        _checking = angleStudy || args.Contains("--verify") || args.Contains("--verify-surface") || args.Contains("--verify-blocks") || args.Contains("--verify-toon");
         VerificationControlsClock = _checking;
         _view = new TankView(this);
         _controller = new TankController(this, _view, _solver);
@@ -73,6 +73,7 @@ public partial class DamBreak : Node3D
         var spirv = file.GetSpirV();
         var surfaceSpirv = GD.Load<RDShaderFile>("res://Shaders/WaterSurface.glsl")?.GetSpirV();
         var volumeSpirv = GD.Load<RDShaderFile>("res://Shaders/WaterVolume.glsl")?.GetSpirV();
+        var waveMask = GD.Load<Texture2D>("res://Shaders/T_WaterWaves_M.png");
         var mesh = _view.Instances.GetRid();
         var cube = _view.CubeInstance.GetRid();
         RenderingServer.CallOnRenderThread(Callable.From(() => {
@@ -80,7 +81,11 @@ public partial class DamBreak : Node3D
                 _solver.Initialize(spirv,mesh,cube);
                 try {
                     if (surfaceSpirv == null || volumeSpirv == null) throw new InvalidOperationException("无法导入水面着色器");
-                    if (!angleStudy) _view.Water.Initialize(surfaceSpirv,volumeSpirv,_solver);
+                    if (!angleStudy)
+                    {
+                        if (waveMask == null) throw new InvalidOperationException("无法载入水纹贴图");
+                        _view.Water.Initialize(surfaceSpirv,volumeSpirv,_solver,waveMask);
+                    }
                 } catch (Exception e) { Callable.From(() => SurfaceFailed(e.Message)).CallDeferred(); }
                 Callable.From(OnInitialized).CallDeferred();
             } catch (Exception e) { Callable.From(() => Fail(e.Message)).CallDeferred(); }
@@ -102,6 +107,7 @@ public partial class DamBreak : Node3D
                     GetTree().Quit();
                     return;
                 }
+                if (OS.GetCmdlineUserArgs().Contains("--verify-toon")) await SurfaceCheck.CompareStyles(this);
                 if (OS.GetCmdlineUserArgs().Contains("--verify-surface")) await SurfaceCheck.Run(this);
                 if (OS.GetCmdlineUserArgs().Contains("--verify")) await SolverCheck.Run(this);
                 else if (OS.GetCmdlineUserArgs().Contains("--verify-blocks")) await SolverCheck.CheckMultipleBlocks(this);
@@ -131,6 +137,13 @@ public partial class DamBreak : Node3D
         _view.ShowSurface(SurfaceVisible);
         _panel.Display(SurfaceVisible,true);
     }
+    internal void ToggleWaterStyle()
+    {
+        if (!SurfaceVisible) return;
+        _view.Water.Toon = !_view.Water.Toon;
+        _panel.ShowWaterStyle(_view.Water.Toon);
+    }
+
     internal void Toggle()
     {
         if (!_ready) return;
@@ -249,8 +262,12 @@ public partial class DamBreak : Node3D
         if (IsInsideTree() && Grid.Level != (int)SessionSettings[WaterSettings.Resolution])
             GetTree().ReloadCurrentScene();
     }
-    private void Refresh() => _panel.Update(_closed ? "闸门关闭" : _running ? "水流模拟中" : _start == WaterStart.Drops && _steps == 0 ? "双滴待释放" : "已暂停",
-        _closed,_running,_steps);
+    private void Refresh()
+    {
+        _view.Water.SimulationTime = _steps * ParticleSolver.Dt;
+        _panel.Update(_closed ? "闸门关闭" : _running ? "水流模拟中" : _start == WaterStart.Drops && _steps == 0 ? "双滴待释放" : "已暂停",
+            _closed,_running,_steps);
+    }
 
     internal Task<float[]> ReadParticles() => ReadGpu(_solver.Snapshot);
     internal Task<float[]> ReadCube(int index = -1) => ReadGpu(() => _solver.CubeSnapshot(index));
@@ -309,6 +326,7 @@ public partial class DamBreak : Node3D
                 case Key.G: ToggleWaterPlacement(); break;
                 case Key.T: ResetWater(WaterStart.Basin); break;
                 case Key.C: ResetWater(WaterStart.Drops); break;
+                case Key.H: ToggleWaterStyle(); break;
                 case Key.V: ToggleSurface(); break;
                 case Key.Key1: SelectMaterial(BlockMaterial.Foam); break;
                 case Key.Key2: SelectMaterial(BlockMaterial.Pine); break;

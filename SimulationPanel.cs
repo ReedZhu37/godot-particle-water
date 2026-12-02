@@ -8,7 +8,7 @@ internal sealed class SimulationPanel
     private readonly Label _waterCount, _waterHint;
     private readonly Button _play, _step, _throw;
     private readonly Button[] _materials = new Button[3];
-    private readonly Button _display;
+    private readonly Button _display, _style;
     private readonly VBoxContainer _particleColors = new() { Visible = false };
     private readonly OptionButton _liquid = new() { Name="LiquidPicker", FocusMode=Control.FocusModeEnum.None };
     private readonly IReadOnlyList<LiquidProfile> _profiles;
@@ -110,6 +110,9 @@ internal sealed class SimulationPanel
         _display = ButtonFor("切换到粒子视图  V", parent.ToggleSurface, false);
         _display.Name = "WaterDisplay";
         view.AddChild(_display);
+        _style = ButtonFor("", parent.ToggleWaterStyle, false);
+        ShowWaterStyle(false);
+        view.AddChild(_style);
         view.AddChild(_particleColors);
         BuildParticleColors(setParticleColor);
         view.AddChild(Text("右键旋转  ·  滚轮缩放", 13, "a8bbc3"));
@@ -233,7 +236,10 @@ internal sealed class SimulationPanel
         _status.AddThemeColorOverride(_fontColor, new Color("ffb38d"));
         _play.Disabled = _step.Disabled = _throw.Disabled = true;
     }
+    public void ShowWaterStyle(bool toon) => _style.Text = toon ? "水面风格 · 动画  H" : "水面风格 · 自然  H";
+
     public void Display(bool surface, bool available) {
+        _style.Visible = surface && available;
         _particleColors.Visible = !surface;
         _display.Text = available ? (surface ? "切换到粒子视图  V" : "切换到水面视图  V") : "水面不可用";
         _display.Disabled = !available;

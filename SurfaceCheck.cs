@@ -169,6 +169,80 @@ internal static class SurfaceCheck
         GD.Print($"SURFACE_OK wet={wet:F3} dry={empty:F3} toggle={modeDelta:F3} airborne={airDelta:F3} underwater={underwater:F3} resized={rotated:F3}");
     }
 
+    internal static async Task CompareStyles(DamBreak scene)
+    {
+        var viewport = scene.GetViewport();
+        var dir = OS.GetCmdlineUserArgs().FirstOrDefault(s => s.StartsWith("--surface-frames="))?.Split('=', 2)[1];
+        if (dir != null) Directory.CreateDirectory(dir);
+
+        async Task<Image> Capture(string name)
+        {
+            await scene.ToSignal(scene.GetTree(), SceneTree.SignalName.ProcessFrame);
+            RenderingServer.ForceDraw(false);
+            var image = viewport.GetTexture().GetImage();
+            if (dir != null && image.SavePng(Path.Combine(dir, name + ".png")) != Error.Ok)
+                throw new IOException(name);
+            return image;
+        }
+
+        void SwitchStyle()
+        {
+            using var key = new InputEventKey { Keycode = Key.H, Pressed = true };
+            scene._UnhandledInput(key);
+        }
+
+        async Task Pair(string name, bool checkState = false)
+        {
+            var before = checkState ? await scene.ReadParticles() : null;
+            using var natural = await Capture(name + "-natural");
+            SwitchStyle();
+            using var toon = await Capture(name + "-toon");
+            SwitchStyle();
+            if (before == null) return;
+            using var restored = await Capture(name + "-restored");
+            var wet = viewport.GetCamera3D().UnprojectPosition(new Vector3(0.9f, 1.2f, 1.5f));
+            var air = viewport.GetCamera3D().UnprojectPosition(new Vector3(4.0f, 2.6f, 1.4f));
+            Vector2 scale = (Vector2)natural.GetSize() / viewport.GetVisibleRect().Size;
+            float waterDelta = Difference(natural, toon, (Vector2I)(wet * scale));
+            float airDelta = Difference(natural, toon, (Vector2I)(air * scale));
+            if (waterDelta < 0.06f || airDelta > 0.01f || Difference(natural, restored, (Vector2I)(wet * scale)) > 0.01f
+                || !before.SequenceEqual(await scene.ReadParticles()))
+                throw new InvalidOperationException($"动画水面切换异常 wet={waterDelta:F3} air={airDelta:F3}");
+            GD.Print($"TOON_SWITCH_OK wet={waterDelta:F3} air={airDelta:F3} particles={before.Length / 8}");
+        }
+
+        await Pair("column", true);
+        scene.Toggle();
+        for (int step = 96; step <= 156; step += 3)
+        {
+            scene.Advance(step == 96 ? 96 : 3);
+            await Pair($"dam-{step:000}");
+        }
+        scene.ResetWater(WaterStart.Basin);
+        scene.SelectMaterial(BlockMaterial.Pine);
+        scene.ThrowCube();
+        for (int step = 0; step <= 90; step += 3)
+        {
+            if (step > 0) scene.Advance(3);
+            await Pair($"block-{step:000}");
+            if (step == 72 && dir != null)
+            {
+                SwitchStyle();
+                var water = (WaterSurface)viewport.GetCamera3D().Compositor.CompositorEffects[0];
+                var original = water.Settings;
+                RenderingServer.CallOnRenderThread(Callable.From(() => {
+                    water.Settings = original.With(WaterSettings.SurfaceStrokes, 0f);
+                }));
+                using var before = await Capture("block-072-before-strokes");
+                RenderingServer.CallOnRenderThread(Callable.From(() => { water.Settings = original; }));
+                using var after = await Capture("block-072-after-strokes");
+                SwitchStyle();
+            }
+        }
+        scene.ResetTank();
+        GD.Print("TOON_OK paired dam and pine impact");
+    }
+
     private static async Task CheckDrops(DamBreak scene,Func<string?,Task<Image>> shot)
     {
         using var still=new InputEventKey{Keycode=Key.T,Pressed=true};
