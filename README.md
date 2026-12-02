@@ -24,6 +24,10 @@
 
 本地水面实验使用 Hazel Stagner 为《Spirit Crossing》绘制的平铺水纹遮罩。用 `water set surface_strokes 0.5` 可调淡纹路，设为 `0` 可关闭。贴图来源见[作者的制作笔记](https://hazelstagner.gay/2025/03/21/spirit-crossing-ocean-shader/)和[原始 PNG](https://hazelstagner.gay/wp-content/uploads/2025/03/T_WaterWaves_M.png)。
 
+水面用不同速度采样两层水纹，用正弦和余弦轻微扭曲采样位置，再用闪光遮罩选择局部亮线。斜视时按水面切平面估算像素覆盖范围，做各向异性过滤。动画使用本项目的 `Shaders/WaterShimmer.tres` 曲线，暂停模拟会停在当前相位。[作者展示的闪光遮罩](https://hazelstagner.gay/wp-content/uploads/2025/03/T_SparkleMask_M.png)
+
+![松木入水第 96 步的分层着色对照，右侧是原始像素两倍放大](docs/pine-096-surface-detail.png)
+
 在水面视图按 **H**，或打开「调试 → 视图 → 水面风格」，可在自然和动画着色之间切换。暂停后仍可切换，用同一帧观察薄水片、飞滴和水下方块。动画模式按水层厚度分色，减弱折射，并给自由表面加亮边和成块的高光。
 
 ![同一帧左为自然水、右为动画水，上为溃坝浪尖、下为松木入水](docs/toon-water.png)

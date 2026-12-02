@@ -9,8 +9,9 @@ internal partial class WaterSurface : CompositorEffect
     private readonly WaterVolume _volume = new();
     private RD _rd = null!;
     private Rid _shader, _pipeline, _sampler, _linear, _background;
-    private Texture2D _waveMask = null!;
-    private Rid _waveTexture, _waveSampler;
+    private Texture2D _waveMask = null!, _sparkleMask = null!;
+    private Curve _shimmer = null!;
+    private Rid _waveTexture, _sparkleTexture, _waveSampler;
     private Rid _set, _color, _depth;
     private Vector2I _size;
     private bool _failed;
@@ -27,7 +28,8 @@ internal partial class WaterSurface : CompositorEffect
         AccessResolvedDepth = true;
     }
 
-    public void Initialize(RDShaderSpirV spirv, RDShaderSpirV volumeCode, ParticleSolver solver, Texture2D waveMask)
+    public void Initialize(RDShaderSpirV spirv, RDShaderSpirV volumeCode, ParticleSolver solver,
+        Texture2D waveMask, Texture2D sparkleMask, Curve shimmer)
     {
         _rd = RenderingServer.GetRenderingDevice();
         _spacing=solver.Grid.Spacing;
@@ -42,9 +44,14 @@ internal partial class WaterSurface : CompositorEffect
         sampler.RepeatU = sampler.RepeatV = sampler.RepeatW = RD.SamplerRepeatMode.ClampToEdge;
         _linear = Checked(_rd.SamplerCreate(sampler));
         _waveMask = waveMask;
+        _sparkleMask = sparkleMask;
+        _shimmer = shimmer;
         _waveTexture = Checked(RenderingServer.TextureGetRdTexture(_waveMask.GetRid(), false));
+        _sparkleTexture = Checked(RenderingServer.TextureGetRdTexture(_sparkleMask.GetRid(), false));
         sampler.RepeatU = sampler.RepeatV = RD.SamplerRepeatMode.Repeat;
         sampler.MipFilter = RD.SamplerFilter.Linear;
+        sampler.UseAnisotropy = true;
+        sampler.AnisotropyMax = 8;
         _waveSampler = Checked(_rd.SamplerCreate(sampler));
     }
 
@@ -70,6 +77,7 @@ internal partial class WaterSurface : CompositorEffect
             // GetCamProjection already includes Godot's GPU reversed-Z correction.
             float near = (projection.W.Z-1f)/projection.Z.Z, far = projection.W.Z/projection.Z.Z;
             // Orthographic camera. Each column is a world-space camera axis.
+            float time = SimulationTime;
             Span<float> constants = stackalloc float[] {
                 basis.X.X,basis.X.Y,basis.X.Z,origin.X, basis.Y.X,basis.Y.Y,basis.Y.Z,origin.Y,
                 basis.Z.X,basis.Z.Y,basis.Z.Z,origin.Z, 2f/(size.X*Mathf.Abs(projection.X.X)),
@@ -77,7 +85,7 @@ internal partial class WaterSurface : CompositorEffect
                 tank.X,tank.Y,tank.Z,_spacing, 0,size.X,size.Y,Toon ? 1f : 0f,
                 Settings[WaterSettings.Iso],Settings[WaterSettings.Refraction],
                 Settings[WaterSettings.Absorption],Settings[WaterSettings.Glint],
-                Settings[WaterSettings.SurfaceStrokes],SimulationTime,0,0 };
+                Settings[WaterSettings.SurfaceStrokes],time,_shimmer.SampleBaked(Mathf.PosMod(time / 3.6f, 1f)),0 };
             uint gx = (uint)((size.X+7)/8), gy = (uint)((size.Y+7)/8);
             long list = _rd.ComputeListBegin();
             _rd.ComputeListBindComputePipeline(list,_pipeline);
@@ -134,6 +142,7 @@ internal partial class WaterSurface : CompositorEffect
         Add(RD.UniformType.Image,color);
         Add(RD.UniformType.Image,_background);
         Add(RD.UniformType.SamplerWithTexture,_waveSampler,_waveTexture);
+        Add(RD.UniformType.SamplerWithTexture,_waveSampler,_sparkleTexture);
         _set = Checked(_rd.UniformSetCreate(uniforms,_shader,0));
         _color = color;
         _depth = depth;

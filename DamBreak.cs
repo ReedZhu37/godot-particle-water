@@ -75,6 +75,8 @@ public partial class DamBreak : Node3D
         var surfaceSpirv = GD.Load<RDShaderFile>("res://Shaders/WaterSurface.glsl")?.GetSpirV();
         var volumeSpirv = GD.Load<RDShaderFile>("res://Shaders/WaterVolume.glsl")?.GetSpirV();
         var waveMask = GD.Load<Texture2D>("res://Shaders/T_WaterWaves_M.png");
+        var sparkleMask = GD.Load<Texture2D>("res://Shaders/T_SparkleMask_M.png");
+        var shimmer = GD.Load<Curve>("res://Shaders/WaterShimmer.tres");
         var mesh = _view.Instances.GetRid();
         var cube = _view.CubeInstance.GetRid();
         RenderingServer.CallOnRenderThread(Callable.From(() => {
@@ -84,8 +86,9 @@ public partial class DamBreak : Node3D
                     if (surfaceSpirv == null || volumeSpirv == null) throw new InvalidOperationException("无法导入水面着色器");
                     if (!angleStudy)
                     {
-                        if (waveMask == null) throw new InvalidOperationException("无法载入水纹贴图");
-                        _view.Water.Initialize(surfaceSpirv,volumeSpirv,_solver,waveMask);
+                        if (waveMask == null || sparkleMask == null || shimmer == null)
+                            throw new InvalidOperationException("无法载入水纹、闪光遮罩或水面动画曲线");
+                        _view.Water.Initialize(surfaceSpirv,volumeSpirv,_solver,waveMask,sparkleMask,shimmer);
                     }
                 } catch (Exception e) { Callable.From(() => SurfaceFailed(e.Message)).CallDeferred(); }
                 Callable.From(OnInitialized).CallDeferred();

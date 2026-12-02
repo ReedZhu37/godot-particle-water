@@ -6,13 +6,14 @@ layout(set=0,binding=1) uniform sampler2D scene_depth;
 layout(set=0,binding=2,rgba16f) uniform restrict image2D scene;
 layout(set=0,binding=3,rgba16f) uniform restrict image2D background;
 layout(set=0,binding=4) uniform sampler2D wave_mask;
+layout(set=0,binding=5) uniform sampler2D sparkle_mask;
 layout(push_constant,std430) uniform Camera {
     vec4 right,up,back; // camera axes; w components hold eye position
     vec4 scale_clip;   // world units per pixel, near, far
     vec4 tank;         // box dimensions and rest particle spacing
     vec4 frame;        // pass, width, height, toon style
     vec4 optics;       // isovalue, refraction, absorption, highlight
-    vec4 strokes;      // strength, simulation seconds
+    vec4 strokes;      // strength, simulation seconds, sampled animation curve
 } pc;
 
 float opaque_depth(ivec2 p) {
@@ -20,16 +21,29 @@ float opaque_depth(ivec2 p) {
 }
 float value(vec3 uvw) { return textureLod(fluid_field,uvw,0).r; }
 
-// Sample the artist's tile on the reconstructed surface, using the simulation clock when UVs move.
-float surface_strokes(vec3 hit, vec3 n, float thickness, float cosine) {
+// Project a one-pixel camera offset onto the local tangent plane for anisotropic filtering.
+vec2 surface_footprint(vec3 offset, vec3 n, float cosine) {
+    vec3 tangent = offset - pc.back.xyz * (dot(n, offset) / max(cosine, 0.08));
+    return tangent.xz;
+}
+
+vec3 surface_ink(vec3 hit, vec3 n, float cosine) {
     const float tile_size = 4.4;
-    vec2 uv = (hit.xz + 0.12 * n.xz + vec2(0.0, 0.23 * hit.y)) / tile_size;
-    uv += pc.strokes.y * vec2(0.018, -0.012);
-    float texels_per_pixel = float(textureSize(wave_mask, 0).x) * pc.scale_clip.y / tile_size;
-    float lod = log2(max(1.0, texels_per_pixel / max(cosine, 0.14)));
-    float ink = textureLod(wave_mask, uv, lod).r;
-    return ink * mix(0.67, 0.98, smoothstep(0.09, 0.52, length(n.xz)))
-               * smoothstep(0.33, 0.70, n.y) * smoothstep(0.08, 0.23, thickness);
+    vec2 dx = surface_footprint(pc.right.xyz * pc.scale_clip.x, n, cosine) / tile_size;
+    vec2 dy = surface_footprint(-pc.up.xyz * pc.scale_clip.y, n, cosine) / tile_size;
+    float t = pc.strokes.y;
+    vec2 uv = (hit.xz + 0.16 * n.xz) / tile_size;
+    vec2 warp = vec2(sin(5.8 * uv.y + 0.51 * t), cos(6.9 * uv.x - 0.38 * t));
+    vec2 crest_uv = uv + 0.024 * warp + vec2(0.014, -0.009) * t;
+    float crest = textureGrad(wave_mask, crest_uv, dx, dy).r;
+    vec2 under_uv = uv * 0.71 - warp * 0.029 + vec2(0.29, 0.41) + vec2(-0.009, 0.016) * t;
+    float under = textureGrad(wave_mask, under_uv, dx * 0.71, dy * 0.71).r;
+    vec2 glint_uv = crest_uv * 0.78 + vec2(0.11, 0.07) - vec2(0.012, 0.006) * t;
+    float glints = textureGrad(sparkle_mask, glint_uv, dx * 0.78, dy * 0.78).r;
+    float ink = smoothstep(0.31, 0.69, crest);
+    float breakup = smoothstep(0.13, 0.67, under + 0.40 * glints);
+    float glint = smoothstep(mix(0.83, 0.56, pc.strokes.z), 0.96, glints);
+    return vec3(under, ink, ink * max(breakup, glint));
 }
 
 // Flat pigment bands follow optical thickness. The free surface alone receives painted accents.
@@ -42,11 +56,19 @@ vec3 toon_water(vec3 through, vec3 hit, vec3 n, float thickness, bool on_wall, f
     if (on_wall) return body;
 
     float top = smoothstep(0.46, 0.60, n.y);
-    body = mix(body, vec3(0.08, 0.69, 0.80), top * 0.62);
+    float slope = smoothstep(0.10, 0.62, length(n.xz));
+    float sky = 1.0 - cosine;
+    body = mix(body, vec3(0.06, 0.54, 0.66), top * (0.20 + 0.16 * sky));
     float rim = (1.0 - smoothstep(0.12, 0.27, cosine)) * smoothstep(0.0, 0.42, n.y);
-    float shine = smoothstep(0.945, 0.975, highlight);
+    float shine = smoothstep(0.964, 0.984, highlight) * mix(0.32, 0.88, slope);
     float accent = max(0.78 * rim, shine) * clamp(pc.optics.w * 1.9, 0.0, 1.0);
-    accent = max(accent, pc.strokes.x * surface_strokes(hit, n, thickness, cosine));
+    if (pc.strokes.x > 0.0 && n.y > 0.27) {
+        vec3 ink = surface_ink(hit, n, cosine);
+        float coverage = pc.strokes.x * smoothstep(0.27, 0.66, n.y) * smoothstep(0.08, 0.23, thickness);
+        body = mix(body, vec3(0.025, 0.32, 0.49), coverage * 0.27 * ink.x);
+        body = mix(body, vec3(0.24, 0.70, 0.74), coverage * 0.45 * ink.y);
+        accent = max(accent, coverage * mix(0.62 * ink.z, max(ink.z, 0.88 * ink.y), slope));
+    }
     return mix(body, vec3(0.83, 0.98, 1.0), accent);
 }
 

@@ -226,7 +226,7 @@ internal static class SurfaceCheck
         scene.ResetWater(WaterStart.Basin);
         scene.SelectMaterial(BlockMaterial.Pine);
         scene.ThrowCube();
-        for (int step = 0; step <= 90; step += 3)
+        for (int step = 0; step <= 120; step += 3)
         {
             if (step > 0) scene.Advance(3);
             await Pair($"block-{step:000}");
