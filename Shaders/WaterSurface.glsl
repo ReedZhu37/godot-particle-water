@@ -5,12 +5,14 @@ layout(set=0,binding=0) uniform sampler3D fluid_field;
 layout(set=0,binding=1) uniform sampler2D scene_depth;
 layout(set=0,binding=2,rgba16f) uniform restrict image2D scene;
 layout(set=0,binding=3,rgba16f) uniform restrict image2D background;
+layout(set=0,binding=4) uniform sampler2D wave_mask;
 layout(push_constant,std430) uniform Camera {
     vec4 right,up,back; // camera axes; w components hold eye position
     vec4 scale_clip;   // world units per pixel, near, far
     vec4 tank;         // box dimensions and rest particle spacing
     vec4 frame;        // pass, width, height, toon style
     vec4 optics;       // isovalue, refraction, absorption, highlight
+    vec4 strokes;      // strength, simulation seconds
 } pc;
 
 float opaque_depth(ivec2 p) {
@@ -18,8 +20,20 @@ float opaque_depth(ivec2 p) {
 }
 float value(vec3 uvw) { return textureLod(fluid_field,uvw,0).r; }
 
+// Sample the artist's tile on the reconstructed surface, using the simulation clock when UVs move.
+float surface_strokes(vec3 hit, vec3 n, float thickness, float cosine) {
+    const float tile_size = 4.4;
+    vec2 uv = (hit.xz + 0.12 * n.xz + vec2(0.0, 0.23 * hit.y)) / tile_size;
+    uv += pc.strokes.y * vec2(0.018, -0.012);
+    float texels_per_pixel = float(textureSize(wave_mask, 0).x) * pc.scale_clip.y / tile_size;
+    float lod = log2(max(1.0, texels_per_pixel / max(cosine, 0.14)));
+    float ink = textureLod(wave_mask, uv, lod).r;
+    return ink * mix(0.67, 0.98, smoothstep(0.09, 0.52, length(n.xz)))
+               * smoothstep(0.33, 0.70, n.y) * smoothstep(0.08, 0.23, thickness);
+}
+
 // Flat pigment bands follow optical thickness. The free surface alone receives painted accents.
-vec3 toon_water(vec3 through, vec3 n, float thickness, bool on_wall, float cosine, float highlight) {
+vec3 toon_water(vec3 through, vec3 hit, vec3 n, float thickness, bool on_wall, float cosine, float highlight) {
     float depth = thickness * pc.optics.z;
     float deep_band = smoothstep(0.48, 0.66, depth);
     vec3 pigment = mix(vec3(0.085, 0.73, 0.74), vec3(0.012, 0.31, 0.55), deep_band);
@@ -32,6 +46,7 @@ vec3 toon_water(vec3 through, vec3 n, float thickness, bool on_wall, float cosin
     float rim = (1.0 - smoothstep(0.12, 0.27, cosine)) * smoothstep(0.0, 0.42, n.y);
     float shine = smoothstep(0.945, 0.975, highlight);
     float accent = max(0.78 * rim, shine) * clamp(pc.optics.w * 1.9, 0.0, 1.0);
+    accent = max(accent, pc.strokes.x * surface_strokes(hit, n, thickness, cosine));
     return mix(body, vec3(0.83, 0.98, 1.0), accent);
 }
 
@@ -99,7 +114,7 @@ void main() {
     vec3 through = imageLoad(background,sample_at).rgb;
     vec3 color;
     if (toon) {
-        color = toon_water(through, n, thickness, on_wall, cosine, highlight);
+        color = toon_water(through, origin + direction * front, n, thickness, on_wall, cosine, highlight);
     } else {
         float fresnel=0.0204+0.9796*pow(1.0-cosine,5.0);
         vec3 sky=mix(vec3(0.045,0.12,0.18),vec3(0.66,0.91,1.08),smoothstep(-0.48,0.42,reflected.y));

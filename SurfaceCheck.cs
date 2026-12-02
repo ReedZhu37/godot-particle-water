@@ -221,6 +221,19 @@ internal static class SurfaceCheck
         {
             if (step > 0) scene.Advance(3);
             await Pair($"block-{step:000}");
+            if (step == 72 && dir != null)
+            {
+                SwitchStyle();
+                var water = (WaterSurface)viewport.GetCamera3D().Compositor.CompositorEffects[0];
+                var original = water.Settings;
+                RenderingServer.CallOnRenderThread(Callable.From(() => {
+                    water.Settings = original.With(WaterSettings.SurfaceStrokes, 0f);
+                }));
+                using var before = await Capture("block-072-before-strokes");
+                RenderingServer.CallOnRenderThread(Callable.From(() => { water.Settings = original; }));
+                using var after = await Capture("block-072-after-strokes");
+                SwitchStyle();
+            }
         }
         scene.ResetTank();
         GD.Print("TOON_OK paired dam and pine impact");

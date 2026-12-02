@@ -66,6 +66,7 @@ public partial class DamBreak : Node3D
         var spirv = file.GetSpirV();
         var surfaceSpirv = GD.Load<RDShaderFile>("res://Shaders/WaterSurface.glsl")?.GetSpirV();
         var volumeSpirv = GD.Load<RDShaderFile>("res://Shaders/WaterVolume.glsl")?.GetSpirV();
+        var waveMask = GD.Load<Texture2D>("res://Shaders/T_WaterWaves_M.png");
         var mesh = _view.Instances.GetRid();
         var cube = _view.CubeInstance.GetRid();
         RenderingServer.CallOnRenderThread(Callable.From(() => {
@@ -73,7 +74,8 @@ public partial class DamBreak : Node3D
                 _solver.Initialize(spirv,mesh,cube);
                 try {
                     if (surfaceSpirv == null || volumeSpirv == null) throw new InvalidOperationException("无法导入水面着色器");
-                    _view.Water.Initialize(surfaceSpirv,volumeSpirv,_solver);
+                    if (waveMask == null) throw new InvalidOperationException("无法载入水纹贴图");
+                    _view.Water.Initialize(surfaceSpirv,volumeSpirv,_solver,waveMask);
                 } catch (Exception e) { Callable.From(() => SurfaceFailed(e.Message)).CallDeferred(); }
                 Callable.From(OnInitialized).CallDeferred();
             } catch (Exception e) { Callable.From(() => Fail(e.Message)).CallDeferred(); }
@@ -206,8 +208,12 @@ public partial class DamBreak : Node3D
         if (IsInsideTree() && Grid.Level != (int)SessionSettings[WaterSettings.Resolution])
             GetTree().ReloadCurrentScene();
     }
-    private void Refresh() => _panel.Update(_closed ? "闸门关闭" : _running ? "水流模拟中" : _start == WaterStart.Drops && _steps == 0 ? "双滴待释放" : "已暂停",
-        _closed,_running,_steps);
+    private void Refresh()
+    {
+        _view.Water.SimulationTime = _steps * ParticleSolver.Dt;
+        _panel.Update(_closed ? "闸门关闭" : _running ? "水流模拟中" : _start == WaterStart.Drops && _steps == 0 ? "双滴待释放" : "已暂停",
+            _closed,_running,_steps);
+    }
 
     internal Task<float[]> ReadParticles() => ReadGpu(_solver.Snapshot);
     internal Task<float[]> ReadCube() => ReadGpu(_solver.CubeSnapshot);

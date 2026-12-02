@@ -30,6 +30,7 @@ internal sealed class WaterSettings
     public static readonly Parameter Refraction = Define("refraction", 0.095f, 0f, 0.3f, "水面折射偏移");
     public static readonly Parameter Absorption = Define("absorption", 1f, 0f, 4f, "水体吸收强度");
     public static readonly Parameter Glint = Define("glint", 0.52f, 0f, 2f, "水面高光强度");
+    public static readonly Parameter SurfaceStrokes = Define("surface_strokes", 1f, 0f, 1f, "动画水面断续白纹的不透明度");
     public static readonly Parameter Resolution = Define("resolution", 3f, 1f, 3f, "粒子档位 1/2/3（2400/8100/19200），切换会重新开局", true);
 
     public static readonly Parameter[] MaterialDensity = MaterialParameters("density", "相对水密度", 0.05f, 12f, m => m.Density());
