@@ -6,8 +6,8 @@ using RD = Godot.RenderingDevice;
 // Camera-independent optical density. Only the committed particle state can invalidate it.
 internal sealed class WaterVolume
 {
-    private readonly Vector3I _lattice=(Vector3I)(ParticleSolver.Tank/(ParticleSolver.Spacing/4)).Ceil()+Vector3I.One;
-    private readonly Vector3I _cells=(Vector3I)(ParticleSolver.Tank/(2.65f*ParticleSolver.Spacing)).Ceil();
+    private Vector3I _lattice;
+    private WaterSettings? _lastSettings;
     private RD _rd=null!;
     private ParticleSolver _solver=null!;
     private Rid _shader,_pipeline,_neighbors,_shapes,_sum,_field,_set;
@@ -17,11 +17,13 @@ internal sealed class WaterVolume
     public void Initialize(RD rd,ParticleSolver solver,RDShaderSpirV code)
     {
         _rd=rd; _solver=solver;
+        _lattice=(Vector3I)(ParticleSolver.Tank/(solver.Grid.Spacing/3)).Ceil()+Vector3I.One;
+        var maxCells=Cells(WaterSettings.FitReach.Min);
         if(!string.IsNullOrEmpty(code.CompileErrorCompute)) throw new InvalidOperationException(code.CompileErrorCompute);
         _shader=Checked(rd.ShaderCreateFromSpirV(code,"Anisotropic particle density"));
         _pipeline=Checked(rd.ComputePipelineCreate(_shader));
-        _neighbors=Checked(rd.StorageBufferCreate((uint)((_cells.X*_cells.Y*_cells.Z+ParticleSolver.Count)*4)));
-        _shapes=Checked(rd.StorageBufferCreate((uint)(ParticleSolver.Count*80)));
+        _neighbors=Checked(rd.StorageBufferCreate((uint)((maxCells.X*maxCells.Y*maxCells.Z+solver.Grid.Count)*4)));
+        _shapes=Checked(rd.StorageBufferCreate((uint)(solver.Grid.Count*80)));
         _sum=Checked(rd.StorageBufferCreate((uint)(_lattice.X*_lattice.Y*_lattice.Z*4)));
         using var format=new RDTextureFormat {
             TextureType=RD.TextureType.Type3D, Format=RD.DataFormat.R32Sfloat,
@@ -38,28 +40,35 @@ internal sealed class WaterVolume
     }
 
     private static Rid Checked(Rid r)=>r.IsValid ? r : throw new InvalidOperationException("无法创建液面密度场资源。");
-    public void Update()
+    private Vector3I Cells(float reach) => (Vector3I)(ParticleSolver.Tank/(reach*_solver.Grid.Spacing)).Ceil();
+
+    public void Update(WaterSettings settings)
     {
-        if(_solver.Revision==_revision) return;
+        if(_solver.Revision==_revision && ReferenceEquals(settings,_lastSettings)) return;
+        var cells=Cells(settings[WaterSettings.FitReach]);
+        var grid=_solver.Grid;
         int voxels=_lattice.X*_lattice.Y*_lattice.Z;
         _rd.BufferClear(_sum,0,(uint)(voxels*4));
-        _rd.BufferClear(_neighbors,0,(uint)(_cells.X*_cells.Y*_cells.Z*4));
+        _rd.BufferClear(_neighbors,0,(uint)(cells.X*cells.Y*cells.Z*4));
         var tank=ParticleSolver.Tank;
-        Span<int> pc=stackalloc int[]{_cells.X,_cells.Y,_cells.Z,ParticleSolver.Count,_lattice.X,_lattice.Y,_lattice.Z,0,
-            BitConverter.SingleToInt32Bits(tank.X),BitConverter.SingleToInt32Bits(tank.Y),BitConverter.SingleToInt32Bits(tank.Z),
-            BitConverter.SingleToInt32Bits(ParticleSolver.Spacing)};
+        static int F(float f) => BitConverter.SingleToInt32Bits(f);
+        Span<int> pc=stackalloc int[]{cells.X,cells.Y,cells.Z,grid.Count,_lattice.X,_lattice.Y,_lattice.Z,0,
+            F(tank.X),F(tank.Y),F(tank.Z),F(grid.Spacing),
+            F(settings[WaterSettings.FitReach]),F(settings[WaterSettings.RimStretch]),F(settings[WaterSettings.RimSmooth]),0,
+            F(settings[WaterSettings.DropSupport]),F(settings[WaterSettings.SheetSupport]),0,0};
         long list=_rd.ComputeListBegin();
         _rd.ComputeListBindComputePipeline(list,_pipeline);
         _rd.ComputeListBindUniformSet(list,_set,0);
         for(int pass=0;pass<4;pass++) {
             pc[7]=pass;
             _rd.ComputeListSetPushConstant(list,MemoryMarshal.AsBytes(pc),(uint)(pc.Length*4));
-            int groups=pass switch { 2=>ParticleSolver.Count,3=>(voxels+63)/64,_=>(ParticleSolver.Count+63)/64 };
+            int groups=pass switch { 2=>grid.Count,3=>(voxels+63)/64,_=>(grid.Count+63)/64 };
             _rd.ComputeListDispatch(list,(uint)groups,1,1);
             if(pass<3) _rd.ComputeListAddBarrier(list);
         }
         _rd.ComputeListEnd();
         _revision=_solver.Revision;
+        _lastSettings=settings;
     }
 
     public void Release()

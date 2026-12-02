@@ -9,13 +9,14 @@ internal sealed class TankView
     private readonly ShaderMaterial _surface = new();
     private readonly ShaderMaterial _submergedEdges = new();
     private readonly MultiMeshInstance3D _beads = new();
+    private readonly ShaderMaterial _beadMaterial = new();
     public WaterSurface Water { get; } = new();
     private readonly Node3D _gate = new();
     private readonly Camera3D _camera = new() { Projection = Camera3D.ProjectionType.Orthogonal, Size = 7.05f, Far = 36f };
     private readonly Node3D _root;
     private float _yaw = 0.32f, _pitch = 0.36f;
 
-    public TankView(Node3D root)
+    public TankView(DamBreak root)
     {
         _root = root;
         Vector3 size = ParticleSolver.Tank;
@@ -61,11 +62,11 @@ internal sealed class TankView
             Box(_gate,new(gateX,1.7f,z),new(0.024f,3.4f,0.024f),gateMaterial);
         Box(_gate,new(gateX,3.4f,size.Z/2),new(0.026f,0.026f,size.Z),gateMaterial);
 
-        var beadMaterial = new ShaderMaterial { Shader = GD.Load<Shader>("res://Shaders/Particles.gdshader") };
-        var bead = new SphereMesh { Radius = ParticleSolver.Radius, Height = 2*ParticleSolver.Radius,
-            RadialSegments = 10, Rings = 5, Material = beadMaterial };
+        _beadMaterial.Shader = GD.Load<Shader>("res://Shaders/Particles.gdshader");
+        var bead = new SphereMesh { Radius = root.Grid.Radius, Height = 2*root.Grid.Radius,
+            RadialSegments = 10, Rings = 5, Material = _beadMaterial };
         Instances = new MultiMesh { TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
-            Mesh = bead, InstanceCount = ParticleSolver.Count,
+            UseCustomData = true, Mesh = bead, InstanceCount = root.Grid.Count,
             CustomAabb = new Aabb(Vector3.Zero, size).Grow(0.2f) };
         _beads.Multimesh = Instances;
         root.AddChild(_beads);
@@ -97,6 +98,12 @@ internal sealed class TankView
         light.LookAt(Vector3.Zero);
     }
     public void Gate(bool closed) => _gate.Visible = closed;
+    public void SetParticleColor(int channel, Vector2 range, GradientTexture1D ramp)
+    {
+        _beadMaterial.SetShaderParameter("field_channel", channel);
+        _beadMaterial.SetShaderParameter("field_range", range);
+        _beadMaterial.SetShaderParameter("color_ramp", ramp);
+    }
     public void ShowSurface(bool enabled)
     {
         Water.Enabled = enabled;

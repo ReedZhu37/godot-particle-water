@@ -6,23 +6,36 @@ using RD = Godot.RenderingDevice;
 
 internal enum WaterStart { Dam, Basin, Drops }
 
+internal readonly record struct ParticleGrid(int Level)
+{
+    public int Columns => 6*(Level+1);
+    public int Layers => 10*(Level+1);
+    public int Slices => 5*(Level+1);
+    public int BasinColumns => 4*Slices;
+    public int Count => Columns*Layers*Slices;
+    public float Spacing => ParticleSolver.Tank.Z/Slices;
+    public float Radius => Spacing*0.45625f;
+    public float Support => Spacing*2;
+}
+
 internal sealed class ParticleSolver
 {
-    public const int Columns = 12, Layers = 20, Slices = 10;
-    public const int Count = Columns * Layers * Slices;
-    public const float Spacing = 0.16f, Radius = 0.073f, Support = Spacing * 2;
+    public ParticleGrid Grid { get; }
+    private int Count => Grid.Count;
+    private float Spacing => Grid.Spacing;
+    private float Support => Grid.Support;
     public const float Dt = 1f / 90f;
-    public const int Iterations = 3;
     public static readonly Vector3 Tank = new(6.4f, 3.9f, 1.6f);
-    public const float GateX = Columns * Spacing;
+    public const float GateX = 1.92f;
     public const float CubeHalf = 0.43f;
     private const int DynamicsBytes = 12 * sizeof(float); // Angular state, water diagnostics and contact properties.
-    private enum Pass { Predict, ClearGrid, BuildGrid, Density, Delta, Apply, Commit, Draw, MoveCube, ReactCube, CohesiveDelta }
+    private enum Pass { Predict, ClearGrid, BuildGrid, Density, Delta, Apply, Commit, Draw, MoveCube, ReactCube, CohesiveDelta, SeedPrediction }
 
-    private readonly Vector3I _grid = (Vector3I)(Tank / Support).Ceil();
+    private readonly Vector3I _grid;
     private readonly List<Rid> _owned = new();
-    private readonly byte[] _initial = MakeInitialState(Columns,Layers);
-    private readonly byte[] _stillWater = MakeInitialState(40,Count/(40*Slices));
+    private readonly byte[] _initial, _stillWater;
+    private WaterSettings _settings;
+    private BlockMaterial _activeMaterial;
     private readonly byte[][] _constants = new byte[Enum.GetValues<Pass>().Length][];
     private RD _rd = null!;
     private Rid _shader, _pipeline, _set, _state, _cubeInstance;
@@ -30,12 +43,21 @@ internal sealed class ParticleSolver
     internal Rid ParticleState => _state;
     internal ulong Revision { get; private set; }
 
-    private static byte[] MakeInitialState(int columns, int layers)
+    public ParticleSolver(WaterSettings settings)
+    {
+        _settings=settings;
+        Grid=new ParticleGrid((int)settings[WaterSettings.Resolution]);
+        _grid=(Vector3I)(Tank/Support).Ceil();
+        _initial=MakeInitialState(Grid.Columns,Grid.Layers);
+        _stillWater=MakeInitialState(Grid.BasinColumns,Count/(Grid.BasinColumns*Grid.Slices));
+    }
+
+    private byte[] MakeInitialState(int columns, int layers)
     {
         var data = new float[Count * 8];
         int n = 0;
         for (int y = 0; y < layers; y++)
-        for (int z = 0; z < Slices; z++)
+        for (int z = 0; z < Grid.Slices; z++)
         for (int x = 0; x < columns; x++, n += 8)
         {
             data[n] = (x + 0.5f) * Spacing;
@@ -51,14 +73,18 @@ internal sealed class ParticleSolver
         // Transfer two compact clusters out of the top layer of the basin, preserving total water volume.
         var seed=(byte[])_stillWater.Clone();
         var values=MemoryMarshal.Cast<byte,float>(seed);
+        const float dropRadius = 0.32f;
+        int reach = Mathf.RoundToInt(dropRadius / Spacing);
+        int topLayer = Grid.BasinColumns * Grid.Slices;
         int moved=0;
         for(int side=-1;side<=1;side+=2)
-        for(int y=-2;y<=2;y++)
-        for(int z=-2;z<=2;z++)
-        for(int x=-2;x<=2;x++)
+        for(int y=-reach;y<=reach;y++)
+        for(int z=-reach;z<=reach;z++)
+        for(int x=-reach;x<=reach;x++)
         {
-            if(x*x+y*y+z*z>4) continue;
-            int index=8*(Count-40*Slices+6*moved++);
+            if(x*x+y*y+z*z>reach*reach) continue;
+            // Coprime stride distributes the donor sites over the basin's top layer.
+            int index=8*(Count-topLayer+(moved++ * (Grid.BasinColumns/2+1)) % topLayer);
             values[index]=Tank.X*0.5f+side*0.55f+x*Spacing;
             values[index+1]=3.28f+y*Spacing;
             values[index+2]=Tank.Z*0.5f+z*Spacing;
@@ -68,7 +94,7 @@ internal sealed class ParticleSolver
     }
 
     // Density of an interior particle on the initial lattice, in normalized Poly6 units.
-    private static float RestDensity()
+    private float RestDensity()
     {
         int depth = Mathf.CeilToInt(Support / Spacing);
         float density = 0;
@@ -106,16 +132,29 @@ internal sealed class ParticleSolver
             uniforms.Add(uniform);
         }
         _set = Own(_rd.UniformSetCreate(uniforms, _shader, 0));
+        ApplySettings(_settings);
+        Reset();
+    }
+
+    public void ApplySettings(WaterSettings settings)
+    {
+        _settings=settings;
         float invRest = 1f / RestDensity();
         for (int pass = 0; pass < _constants.Length; pass++)
         {
             uint U(float f) => BitConverter.SingleToUInt32Bits(f);
-            uint[] words = { (uint)_grid.X, (uint)_grid.Y, (uint)_grid.Z, Count,
-                U(Tank.X), U(Tank.Y), U(Tank.Z), U(Radius), U(Support), U(invRest), U(Dt),
-                U(Spacing), (uint)pass, 0, 0, 0 };
+            uint[] words = { (uint)_grid.X, (uint)_grid.Y, (uint)_grid.Z, (uint)Count,
+                U(Tank.X), U(Tank.Y), U(Tank.Z), U(Grid.Radius), U(Support), U(invRest), U(Dt),
+                U(Spacing), (uint)pass, 0, 0, 0,
+                U(settings[WaterSettings.Viscosity]), U(settings[WaterSettings.Cohesion]),
+                U(settings[WaterSettings.GlassAdhesion]), U(settings[WaterSettings.GlassDrag]),
+                U(settings[WaterSettings.Gravity]), U(MathF.Exp(-Dt*settings[WaterSettings.Damping])),
+                U(settings[WaterSettings.Repulsion]), U(settings[WaterSettings.Relaxation]),
+                U(settings[WaterSettings.BlockLinearDrag]), U(settings[WaterSettings.BlockQuadraticDrag]),
+                U(settings[WaterSettings.BlockSpinDrag]), 0 };
             _constants[pass] = MemoryMarshal.AsBytes(words.AsSpan()).ToArray();
         }
-        Reset();
+        if (_cubeActive) UpdateMaterial();
     }
 
     private Rid Own(Rid rid)
@@ -147,12 +186,21 @@ internal sealed class ParticleSolver
             orientation.X.X,orientation.Y.X,orientation.Z.X,x,
             orientation.X.Y,orientation.Y.Y,orientation.Z.Y,Tank.Y+extents.Y+0.04f,
             orientation.X.Z,orientation.Y.Z,orientation.Z.Z,z, vx,-2.0f,0,CubeHalf };
-        var contact = kind.Contact();
-        float[] dynamics = { -0.7f,0.85f,-2.0f,kind.Density(), 0,0,0,0,
-            contact.Friction,contact.Restitution,0,0 };
+        _activeMaterial=kind;
+        float[] dynamics = { -0.7f,0.85f,-2.0f,0, 0,0,0,0, 0,0,0,0 };
         _rd.BufferUpdate(_state, 0, DynamicsBytes, MemoryMarshal.AsBytes(dynamics.AsSpan()));
         _rd.BufferUpdate(_cubeInstance, 0, 16 * sizeof(float), MemoryMarshal.AsBytes(instance.AsSpan()));
         _cubeActive = true;
+        UpdateMaterial();
+    }
+
+    private void UpdateMaterial()
+    {
+        int id=(int)_activeMaterial;
+        Span<float> density=stackalloc float[]{_settings[WaterSettings.MaterialDensity[id]]};
+        Span<float> contact=stackalloc float[]{_settings[WaterSettings.MaterialFriction[id]],_settings[WaterSettings.MaterialBounce[id]]};
+        _rd.BufferUpdate(_state,12,4,MemoryMarshal.AsBytes(density));
+        _rd.BufferUpdate(_state,32,8,MemoryMarshal.AsBytes(contact));
     }
 
     public void Advance(int steps)
@@ -160,11 +208,19 @@ internal sealed class ParticleSolver
         long list = _rd.ComputeListBegin();
         _rd.ComputeListBindComputePipeline(list, _pipeline);
         _rd.ComputeListBindUniformSet(list, _set, 0);
+        if (steps == 0)
+        {
+            // A restored snapshot also needs a density estimate while the clock is stopped.
+            Dispatch(list, Pass.SeedPrediction);
+            Dispatch(list, Pass.ClearGrid);
+            Dispatch(list, Pass.BuildGrid);
+            Dispatch(list, Pass.Density);
+        }
         for (int s = 0; s < steps; s++)
         {
             if (_cubeActive) Dispatch(list, Pass.MoveCube);
             Dispatch(list, Pass.Predict);
-            for (int iteration = 0; iteration < Iterations; iteration++)
+            for (int iteration = 0; iteration < (int)_settings[WaterSettings.Iterations]; iteration++)
             {
                 Dispatch(list, Pass.ClearGrid);
                 Dispatch(list, Pass.BuildGrid);

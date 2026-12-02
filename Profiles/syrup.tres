@@ -1,0 +1,15 @@
+[gd_resource type="Resource" script_class="LiquidProfile" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://LiquidProfile.cs" id="1"]
+
+[resource]
+resource_name = "糖浆"
+script = ExtResource("1")
+Viscosity = 0.085
+Cohesion = 3.6
+Damping = 0.24
+GlassAdhesion = 4
+GlassDrag = 3
+BlockDrag = 2.8
+BlockQuadraticDrag = 1.05
+BlockSpinDrag = 4

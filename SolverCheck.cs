@@ -21,13 +21,16 @@ internal static class SolverCheck
             Require(image.SavePng(Path.Combine(folder, name+".png")) == Error.Ok, "保存验证画面失败");
         }
         var initial = await scene.ReadParticles();
-        CheckBounds(initial);
+        CheckBounds(scene,initial);
+        await CheckConsoleFlow(scene);
+        await CheckProfiles(scene);
+        await CheckGlass(scene);
         await Capture("closed");
         scene.SingleStep();
         var afterOne = await scene.ReadParticles();
         int falling = 0;
         for (int i=5; i<afterOne.Length; i+=8) if (afterOne[i] < 0) falling++;
-        Require(scene.StepCount == 1 && !scene.Closed && !scene.Running && falling > ParticleSolver.Count/3,
+        Require(scene.StepCount == 1 && !scene.Closed && !scene.Running && falling > scene.Grid.Count/3,
             $"单步未产生预期下落，step={scene.StepCount}, falling={falling}");
         scene.VerificationControlsClock = false;
         scene.Toggle();
@@ -51,7 +54,7 @@ internal static class SolverCheck
                 await Frame();
             }
             var values = await scene.ReadParticles();
-            CheckBounds(values);
+            CheckBounds(scene,values);
             float front = 0, highest = 0;
             int pastGate = 0, returning = 0;
             double speedSq = 0;
@@ -62,12 +65,12 @@ internal static class SolverCheck
                 if (values[i] > ParticleSolver.Tank.X*0.6f && values[i+4] < -0.3f) returning++;
                 speedSq += values[i+4]*values[i+4] + values[i+5]*values[i+5] + values[i+6]*values[i+6];
             }
-            lastRms = Math.Sqrt(speedSq/ParticleSolver.Count);
+            lastRms = Math.Sqrt(speedSq/scene.Grid.Count);
             peakRms = Math.Max(peakRms,lastRms);
             GD.Print($"step={target} front={front:F3} height={highest:F3} rms_speed={lastRms:F3} past_gate={pastGate} returning={returning}");
             if (target == 60 || target == 90 || target == 120) await Capture("step-"+target);
-            if (target == 90) Require(pastGate > ParticleSolver.Count/5, "开闸后水体未能铺开");
-            if (front >= ParticleSolver.Tank.X-ParticleSolver.Radius-0.025f) hitWall = true;
+            if (target == 90) Require(pastGate > scene.Grid.Count/5, "开闸后水体未能铺开");
+            if (front >= ParticleSolver.Tank.X-scene.Grid.Radius-0.025f) hitWall = true;
             if (hitWall && returning > 20) hasReturnFlow = true;
         }
         Require(hitWall && hasReturnFlow, "未检测到撞击右壁后的回流");
@@ -87,7 +90,132 @@ internal static class SolverCheck
         Require(scene.Running && !scene.Closed && (await scene.ReadCube())[15] > 0,
             "关闸时按 B 未开始投掷");
         scene.ResetTank();
-        GD.Print($"DAM_BREAK_OK particles={ParticleSolver.Count} steps=900 live/single_step/pause/reset/bounds/outflow/return/damping=pass");
+        GD.Print($"DAM_BREAK_OK particles={scene.Grid.Count} steps=900 live/single_step/pause/reset/bounds/outflow/return/damping=pass");
+    }
+
+    private static async Task CheckConsoleFlow(DamBreak scene)
+    {
+        var console=scene.GetNode("/root/LimboConsole");
+        void Run(string command) => console.Call("execute_command",command,true);
+        Run("water scene basin");
+        Run("water pause");
+        var pair=await scene.ReadParticles();
+        for(int i=0;i<2;i++) {
+            pair[8*i]=3+i*scene.Grid.Spacing; pair[8*i+1]=2.5f; pair[8*i+2]=0.8f;
+            pair[8*i+6]=i==0 ? 1f : -1f;
+        }
+        Run("water set gravity 0");
+        Run("water set cohesion 0");
+        Run("water set repulsion 0");
+        async Task<float> RelativeSpeed(string viscosity)
+        {
+            Run("water set viscosity "+viscosity);
+            scene.RestoreWaterForCheck(pair,0);
+            Run("water step");
+            var result=await scene.ReadParticles();
+            return result[6]-result[14];
+        }
+        float free=await RelativeSpeed("0"), viscous=await RelativeSpeed("0.2");
+        Run("water set viscosity -1");
+        Require(viscous<free-0.01f && DamBreak.SessionSettings[WaterSettings.Viscosity]==0.2f,
+            "控制台黏性参数未传入 GPU 或范围检查失败");
+        Run("water preset light");
+        Require(DamBreak.SessionSettings[WaterSettings.Viscosity]==0.006f &&
+            DamBreak.SessionSettings[WaterSettings.Gravity]==0, "预设改写了无关参数");
+        Run("water reset");
+        Run("water scene dam");
+        GD.Print($"CONSOLE_FLOW_OK pair_speed_difference free={free:F3} viscous={viscous:F3}");
+    }
+
+    private static async Task CheckProfiles(DamBreak scene)
+    {
+        var console=scene.GetNode("/root/LimboConsole");
+        var picker=(OptionButton)scene.FindChild("LiquidPicker",true,false);
+        void Run(string command) => console.Call("execute_command",command,true);
+        Run("water set iso 0.5");
+        float previousFront=float.PositiveInfinity;
+        foreach (string id in new[]{"light_water","water","syrup","honey"})
+        {
+            var before=await scene.ReadParticles();
+            int atStep=scene.StepCount;
+            Run("water profile "+id);
+            var profile=scene.FindProfile(id);
+            Require(profile!=null && profile.Matches(DamBreak.SessionSettings) &&
+                picker.GetItemText(picker.Selected)==profile.Label && DamBreak.SessionSettings[WaterSettings.Iso]==0.5f &&
+                scene.StepCount==atStep && before.SequenceEqual(await scene.ReadParticles()),"液体切换错误："+id);
+            scene.ResetTank();
+            scene.SingleStep();
+            scene.Advance(59);
+            var particles=await scene.ReadParticles();
+            CheckBounds(scene,particles);
+            var xs=particles.Where((_,i)=>i%8==0).Order().ToArray();
+            float front=xs[(int)(xs.Length*0.95)];
+            GD.Print($"PROFILE {id} step=60 front_x_p95={front:F3}");
+            Require(front<previousFront,"溃坝后液体的流动性顺序错误："+id);
+            previousFront=front;
+        }
+        Run("water set viscosity 0.13");
+        Require(picker.GetItemText(picker.Selected)=="自定义","微调后没有显示自定义液体");
+        Run("water preset original");
+        Require(DamBreak.SessionSettings[WaterSettings.BlockLinearDrag]==scene.FindProfile("honey")!.BlockDrag,
+            "旧预设覆盖了方块阻力");
+        Run("water reset");
+        scene.ResetTank();
+        GD.Print("PROFILES_OK");
+    }
+
+    private static async Task CheckGlass(DamBreak scene)
+    {
+        using var still = new InputEventKey { Keycode=Key.T, Pressed=true };
+        scene._UnhandledInput(still);
+        var seed = await scene.ReadParticles();
+        float gap=scene.Grid.Spacing;
+        float[] x={gap, ParticleSolver.Tank.X-gap, ParticleSolver.Tank.X/2};
+        for (int i=0; i<x.Length; i++)
+        {
+            seed[8*i]=x[i]; seed[8*i+1]=2.5f; seed[8*i+2]=0.6f;
+            seed[8*i+6]=0.8f;
+        }
+        scene.RestoreWaterForCheck(seed,0);
+        scene.Advance(9);
+        var state=await scene.ReadParticles();
+        float left=x[0]-state[0], right=state[8]-x[1];
+        Require(left>0.005f && right>0.005f && Math.Abs(left-right)<0.001f &&
+            Math.Abs(state[16]-x[2])<0.0001f && state[6]>0 && state[14]>0 &&
+            Math.Max(state[6],state[14])<0.95f*state[22],
+            $"玻璃壁的短程吸引或切向阻尼错误，左右位移 {left:F4}, {right:F4}");
+        GD.Print($"GLASS_OK inward={left:F4}/{right:F4} tangential_speed={state[6]:F3} free_speed={state[22]:F3}");
+        scene.ResetWater(WaterStart.Basin);
+        for (int batch=0; batch<45; batch++)
+        {
+            scene.Advance(8);
+            await scene.ToSignal(scene.GetTree(),SceneTree.SignalName.ProcessFrame);
+        }
+        var basin=await scene.ReadParticles();
+        CheckBounds(scene,basin);
+        // Median local surface height along each long pane, excluding the tank corners.
+        float spacing=scene.Grid.Spacing;
+        foreach (bool front in new[]{true,false})
+        {
+            int columns=(int)(ParticleSolver.Tank.X/(2*spacing));
+            float[][] tops={new float[columns],new float[columns],new float[columns]};
+            for (int i=0; i<basin.Length; i+=8)
+            {
+                float xPos=basin[i], depth=front ? basin[i+2] : ParticleSolver.Tank.Z-basin[i+2];
+                if (xPos<0.8f || xPos>ParticleSolver.Tank.X-0.8f) continue;
+                int band=depth<spacing ? 0 : depth<2*spacing ? 1 : 2;
+                if (band==2 && (depth<ParticleSolver.Tank.Z/2-spacing || depth>ParticleSolver.Tank.Z/2)) continue;
+                int column=(int)(xPos/(2*spacing));
+                tops[band][column]=Math.Max(tops[band][column],basin[i+1]);
+            }
+            var heights=tops.Select(row=>row.Where(y=>y>0).Order().ToArray()).ToArray();
+            Require(heights.All(row=>row.Length>=columns/2),"静水贴壁采样不足");
+            var y=heights.Select(row=>row[row.Length/2]).ToArray();
+            Require(y[0]>y[1]+0.08f*spacing && y[1]>y[2]+0.025f*spacing,
+                $"玻璃处粒子水线未向缸内回落，wall={y[0]:F4} shoulder={y[1]:F4} center={y[2]:F4}");
+            GD.Print($"MENISCUS_OK front={front} wall={y[0]:F4} shoulder={y[1]:F4} center={y[2]:F4}");
+        }
+        scene.ResetTank();
     }
 
     private static async Task CheckMaterials(DamBreak scene, Func<Task> frame, Func<string,Task>? capture)
@@ -119,7 +247,7 @@ internal static class SolverCheck
                 if (step%6!=0) continue;
                 float[] cube=await scene.ReadCube(), body=await scene.ReadDynamics();
                 float[] water=await scene.ReadParticles();
-                CheckBounds(water);
+                CheckBounds(scene,water);
                 var pose=new Basis(cube[0],cube[1],cube[2],cube[4],cube[5],cube[6],cube[8],cube[9],cube[10]);
                 var center=new Vector3(cube[3],cube[7],cube[11]);
                 var ext=(pose.X.Abs()+pose.Y.Abs()+pose.Z.Abs())*ParticleSolver.CubeHalf;
@@ -136,8 +264,8 @@ internal static class SolverCheck
                     var p=new Vector3(water[i],water[i+1],water[i+2]);
                     var local=pose.Transposed()*(p-center);
                     var d=(local.Abs()-Vector3.One*ParticleSolver.CubeHalf).Max(Vector3.Zero).Length();
-                    Require(d>=ParticleSolver.Radius-0.0006f,$"{kind} 旋转碰撞体穿透，step={step} d={d}");
-                    if (d<ParticleSolver.Radius+0.006f) contacts++;
+                    Require(d>=scene.Grid.Radius-0.0006f,$"{kind} 旋转碰撞体穿透，step={step} d={d}");
+                    if (d<scene.Grid.Radius+0.006f) contacts++;
                     if (step>36 && step<120 && Math.Abs(p.X-center.X)<1.4f) splash=Math.Max(splash,water[i+5]);
                 }
                 if (step>450) {
@@ -163,12 +291,10 @@ internal static class SolverCheck
         var frozen=await scene.ReadCube();
         await frame();
         Require(!scene.Running && frozen.SequenceEqual(await scene.ReadCube()),"暂停时方块仍在运动");
-        var pineButton=(Button)scene.FindChild("MaterialPine",true,false);
-        var screenPoint=pineButton.GetGlobalRect().GetCenter();
-        foreach(bool down in new[]{true,false}) {
-            using var buttonEvent=new InputEventMouseButton { ButtonIndex=MouseButton.Left, Pressed=down, Position=screenPoint };
-            scene.GetViewport().PushInput(buttonEvent,true);
-        }
+        await DebugMenuCheck.Click(scene,"DebugHome");
+        await DebugMenuCheck.Click(scene,"DebugBlocks");
+        await DebugMenuCheck.Click(scene,"MaterialPine");
+        await DebugMenuCheck.Click(scene,"DebugHome");
         Require(scene.NextMaterial==BlockMaterial.Pine,"材质按钮选择失败");
         Require(Mathf.IsEqualApprox((await scene.ReadDynamics())[3],BlockMaterial.Steel.Density()),"选择下一材质改变了已有方块");
         var camera=scene.GetViewport().GetCamera3D();
@@ -185,10 +311,10 @@ internal static class SolverCheck
         GD.Print("MATERIALS_OK rotate/contacts/foam_float/pine_float/steel_floor/aim/pause/reset=pass");
     }
 
-    private static void CheckBounds(float[] states)
+    private static void CheckBounds(DamBreak scene,float[] states)
     {
-        Require(states.Length == ParticleSolver.Count*8, "粒子数不符");
-        float r=ParticleSolver.Radius-0.0001f;
+        Require(states.Length == scene.Grid.Count*8, "粒子数不符");
+        float r=scene.Grid.Radius-0.0001f;
         for (int i=0; i<states.Length; i+=8)
         {
             for (int k=0; k<8; k++) Require(float.IsFinite(states[i+k]), "状态含非有限数值");

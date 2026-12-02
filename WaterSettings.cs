@@ -1,0 +1,65 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+// A published snapshot is read-only. UI and render-thread work can retain different snapshots.
+internal sealed class WaterSettings
+{
+    internal sealed record Parameter(int Index, string Name, float Default, float Min, float Max, string Help, bool Integer);
+    private static readonly List<Parameter> Catalog = new();
+    public static IReadOnlyList<Parameter> Parameters => Catalog;
+
+    public static readonly Parameter Viscosity = Define("viscosity", 0.018f, 0f, 0.2f, "XSPH 速度平滑，越低越容易形成速度差");
+    public static readonly Parameter Cohesion = Define("cohesion", 2.8f, 0f, 10f, "粒子短程内聚，越低越容易散开");
+    public static readonly Parameter GlassAdhesion = Define("glass_adhesion", 8f, 0f, 15f, "玻璃壁面吸引加速度");
+    public static readonly Parameter GlassDrag = Define("glass_drag", 1.6f, 0f, 10f, "沿玻璃滑动的阻尼率（每秒）");
+    public static readonly Parameter Damping = Define("damping", 0.09f, 0f, 3f, "水粒子整体速度衰减率（每秒）");
+    public static readonly Parameter Gravity = Define("gravity", 9.81f, 0f, 30f, "水和方块共同使用的重力加速度");
+    public static readonly Parameter Iterations = Define("iterations", 3f, 1f, 8f, "每步密度求解次数", true);
+    public static readonly Parameter Repulsion = Define("repulsion", 0.00342f, 0f, 0.012f, "防止粒子聚团的人工压力系数");
+    public static readonly Parameter Relaxation = Define("relaxation", 0.0512f, 0.005f, 0.5f, "密度约束的松弛系数");
+    public static readonly Parameter BlockLinearDrag = Define("block_drag", 1.35f, 0f, 8f, "方块在水中的线性阻力");
+    public static readonly Parameter BlockQuadraticDrag = Define("block_drag_squared", 0.72f, 0f, 4f, "方块在水中的二次阻力");
+    public static readonly Parameter BlockSpinDrag = Define("block_spin_drag", 2f, 0f, 10f, "浸没后方块的旋转阻力");
+    public static readonly Parameter FitReach = Define("fit_reach", 3.8f, 2.65f, 4.5f, "水面重建邻域半径（粒子间距倍数）");
+    public static readonly Parameter RimStretch = Define("rim_stretch", 0.55f, 0f, 1f, "浪尖沿水片方向的拉伸强度");
+    public static readonly Parameter RimSmooth = Define("rim_smooth", 0.82f, 0f, 1f, "水片边缘核中心平滑程度");
+    public static readonly Parameter DropSupport = Define("drop_support", 1.02f, 0.8f, 1.35f, "孤立水滴重建核半径（粒子间距倍数）");
+    public static readonly Parameter SheetSupport = Define("sheet_support", 2.05f, 1.5f, 2.5f, "连续水片重建核半径（粒子间距倍数）");
+    public static readonly Parameter Iso = Define("iso", 0.42f, 0.2f, 0.65f, "水面等值阈值，越高轮廓越瘦");
+    public static readonly Parameter Refraction = Define("refraction", 0.095f, 0f, 0.3f, "水面折射偏移");
+    public static readonly Parameter Absorption = Define("absorption", 1f, 0f, 4f, "水体吸收强度");
+    public static readonly Parameter Glint = Define("glint", 0.52f, 0f, 2f, "水面高光强度");
+    public static readonly Parameter Resolution = Define("resolution", 3f, 1f, 3f, "粒子档位 1/2/3（2400/8100/19200），切换会重新开局", true);
+
+    public static readonly Parameter[] MaterialDensity = MaterialParameters("density", "相对水密度", 0.05f, 12f, m => m.Density());
+    public static readonly Parameter[] MaterialFriction = MaterialParameters("friction", "箱壁摩擦", 0, 2, m => m.Contact().Friction);
+    public static readonly Parameter[] MaterialBounce = MaterialParameters("bounce", "箱壁回弹", 0, 1, m => m.Contact().Restitution);
+
+    private static Parameter Define(string name, float value, float min, float max, string help, bool integer=false)
+    {
+        var parameter = new Parameter(Catalog.Count, name, value, min, max, help, integer);
+        Catalog.Add(parameter);
+        return parameter;
+    }
+
+    private static Parameter[] MaterialParameters(string suffix, string help, float min, float max, Func<BlockMaterial,float> value)
+        => Enum.GetValues<BlockMaterial>().Select(m => Define($"{m.ToString().ToLowerInvariant()}_{suffix}",
+            value(m), min, max, m.Label() + help)).ToArray();
+
+    private readonly float[] _values;
+    public static readonly WaterSettings Defaults = new(Catalog.Select(p => p.Default).ToArray());
+    private WaterSettings(float[] values) => _values = values;
+    public float this[Parameter parameter] => _values[parameter.Index];
+
+    public WaterSettings With(Parameter parameter, float value)
+    {
+        if (!float.IsFinite(value) || value < parameter.Min || value > parameter.Max ||
+            (parameter.Integer && value != MathF.Truncate(value)))
+            throw new ArgumentOutOfRangeException(nameof(value));
+        var values = (float[])_values.Clone();
+        values[parameter.Index] = value;
+        return new WaterSettings(values);
+    }
+
+}

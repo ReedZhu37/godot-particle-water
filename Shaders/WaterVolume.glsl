@@ -12,11 +12,12 @@ layout(push_constant,std430) uniform Params {
     ivec4 grid_count;   // neighbor grid dimensions and particle count
     ivec4 volume_pass;  // density lattice dimensions and operation
     vec4 tank;          // tank dimensions and rest spacing
+    vec4 fit;           // fit reach in spacings, rim stretch, rim smoothing
+    vec4 support;       // isolated and connected support radii (in spacings)
 } pc;
-const float reach_in_spacings=2.65;
 const float fixed_point=65536.0;
 int flatten(ivec3 p,ivec3 dims) { return p.x+dims.x*(p.y+dims.y*p.z); }
-ivec3 cell(vec3 p) { return clamp(ivec3(floor(p/(pc.tank.w*reach_in_spacings))),ivec3(0),pc.grid_count.xyz-1); }
+ivec3 cell(vec3 p) { return clamp(ivec3(floor(p/(pc.tank.w*pc.fit.x))),ivec3(0),pc.grid_count.xyz-1); }
 int link_offset() { return pc.grid_count.x*pc.grid_count.y*pc.grid_count.z; }
 void insert_particle(uint i) {
     grid[link_offset()+i]=atomicExchange(grid[flatten(cell(particles[i].position.xyz),pc.grid_count.xyz)],i+1u);
@@ -25,7 +26,7 @@ void insert_particle(uint i) {
 void fit_kernel(uint i) {
     vec3 p=particles[i].position.xyz;
     ivec3 c=cell(p);
-    float d=pc.tank.w, weight=1.0;
+    float d=pc.tank.w, weight=1.0, near_weight=0.0, strongest=0.0;
     vec3 mean=vec3(0);
     mat3 moment=mat3(0.0);
     for(int z=max(c.z-1,0);z<=min(c.z+1,pc.grid_count.z-1);z++)
@@ -35,10 +36,15 @@ void fit_kernel(uint i) {
         while(next!=0u) {
             uint j=next-1u;
             vec3 v=(particles[j].position.xyz-p)/d;
-            float q2=dot(v,v)/(reach_in_spacings*reach_in_spacings);
+            float r2=dot(v,v), q2=r2/(pc.fit.x*pc.fit.x);
             if(i!=j && q2<1.0) {
-                float w=(1.0-q2)*(1.0-q2);
+                float near=max(0.0,1.0-r2/(2.65*2.65));
+                near_weight+=near*near;
+                // Downweight distant samples moving away from this water sheet.
+                vec3 dv=particles[j].velocity.xyz-particles[i].velocity.xyz;
+                float w=mix(near*near,(1.0-q2)*(1.0-q2),1.0/(1.0+dot(dv,dv)));
                 mean+=w*v; moment+=w*outerProduct(v,v); weight+=w;
+                strongest=max(strongest,w);
             }
             next=grid[link_offset()+j];
         }
@@ -46,15 +52,19 @@ void fit_kernel(uint i) {
     mean/=weight;
     // Regularized covariance yields an ellipsoid directly without a per-particle eigensolve.
     // Dividing by the cube root of its determinant keeps the kernel volume independent of shape.
-    mat3 covariance=moment/weight-outerProduct(mean,mean)+mat3(0.14);
-    mat3 shape=covariance*pow(max(determinant(covariance),1e-8),-1.0/3.0);
-    float connected=smoothstep(0.06,3.0,weight-1.0);
-    float support=d*mix(1.02,2.05,connected);
-    mat3 squared=(mat3(1.0)*(1.0-connected)+shape*connected)*support*support;
-    vec3 center=p+0.46*d*connected*mean;
-    // Do not pull the boundary layer away from a wall covered in water.
-    for(int k=0;k<3;k++)
-        if(p[k]<0.65*d || p[k]>pc.tank[k]-0.65*d) center[k]=p[k];
+    float connected=smoothstep(0.06,3.0,near_weight);
+    // Require support from multiple neighbors before fitting a sheet or filament.
+    float rim=smoothstep(0.08,0.85,weight-1.0-strongest);
+    mat3 covariance=moment/weight-outerProduct(mean,mean)+mat3(0.16);
+    float stretch=pc.fit.y*rim;
+    mat3 shape=(1.0-stretch)*covariance+stretch*covariance*covariance;
+    shape*=pow(max(determinant(shape),1e-8),-1.0/3.0);
+    float support=d*mix(pc.support.x,pc.support.y,connected);
+    float orient=max(connected,rim);
+    mat3 squared=(mat3(1.0)*(1.0-orient)+shape*orient)*support*support;
+    vec3 center=p+d*mix(0.46*connected,pc.fit.z,rim)*mean;
+    // Fade the normal component of the center shift smoothly next to each wall.
+    center=mix(p,center,smoothstep(vec3(0.65*d),vec3(1.5*d),min(p,pc.tank.xyz-p)));
     mat3 metric=inverse(squared);
     float amplitude=1.5666815*d*d*d*inversesqrt(determinant(squared)); // normalized 3D Poly6
     shapes[i]=Kernel(vec4(center,amplitude),vec4(sqrt(vec3(squared[0][0],squared[1][1],squared[2][2])),0),

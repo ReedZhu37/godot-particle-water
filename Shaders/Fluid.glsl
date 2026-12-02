@@ -22,12 +22,14 @@ layout(push_constant, std430) uniform Parameters {
     vec4 extent_radius;  // tank dimensions and particle collision radius
     vec4 kernel;         // support radius, inverse rest density, dt, lattice spacing
     uvec4 operation;
+    vec4 flow;           // XSPH blend, cohesion acceleration, glass adhesion, glass drag
+    vec4 dynamics;       // gravity, per-step velocity retention, artificial pressure, relaxation
+    vec4 block_drag;     // linear, quadratic and angular water resistance
 } params;
 
 // Equal-mass pair forces in scene units. Applied once per time step before constraint relaxation.
 const uint COHESIVE_DELTA = 10u;
-const float cohesion_acceleration = 2.8;
-const float xsph_blend = 0.018;
+const uint SEED_PREDICTION = 11u;
 const uint EMPTY = 0xffffffffu;
 const uint PREDICT = 0u, CLEAR_GRID = 1u, BUILD_GRID = 2u, DENSITY = 3u,
            DELTA = 4u, APPLY = 5u, COMMIT = 6u, DRAW = 7u, MOVE_CUBE = 8u, REACT_CUBE = 9u;
@@ -41,6 +43,16 @@ uint cell_index(ivec3 c) {
 vec3 in_tank(vec3 p) {
     vec3 radius = vec3(params.extent_radius.w);
     return clamp(p, radius, params.extent_radius.xyz - radius);
+}
+
+vec3 glass_velocity(vec3 p, vec3 v, float dt) {
+    // Fixed planar glass. The upper Y bound is a solver limit, not a pane.
+    vec3 lo=1.0-smoothstep(vec3(params.extent_radius.w),vec3(params.kernel.x),p);
+    vec3 hi=1.0-smoothstep(vec3(params.extent_radius.w),vec3(params.kernel.x),params.extent_radius.xyz-p);
+    hi.y=0.0;
+    vec3 wall=lo+hi;
+    vec3 tangential=vec3(wall.y+wall.z,wall.x+wall.z,wall.x+wall.y);
+    return v*exp(-params.flow.w*dt*tangential) + params.flow.z*dt*(hi-lo);
 }
 
 vec3 cube_center() { return vec3(cube_rows[0].w,cube_rows[1].w,cube_rows[2].w); }
@@ -62,10 +74,11 @@ mat3 advance_basis(mat3 basis,vec3 omega,float dt) {
     return basis;
 }
 
-// Four local water columns, each stratified in layers of one particle spacing.
+// Four local water columns. Probe dimensions are fixed in world units.
 // Ignore isolated spray. Sampling beside the box keeps the displaced cavity out of the estimate.
 const uint LAYERS=26u;
-shared uint bins[104];
+const float layer_height=0.16;
+shared uint bins[4u*LAYERS];
 shared vec4 water_motion[64], forces[64], moments[64];
 shared float surface[4];
 
@@ -85,7 +98,7 @@ void sample_water(uint lane,vec3 c,vec3 extent) {
         vec3 p=particles[i].position.xyz;
         vec2 delta=p.xz-c.xz;
         if (any(greaterThan(abs(delta),extent.xz+0.65))) continue;
-        uint bin=min(uint(p.y/params.kernel.w),LAYERS-1u);
+        uint bin=min(uint(p.y/layer_height),LAYERS-1u);
         for (uint k=0u;k<4u;++k) {
             vec2 d=p.xz-probes[k];
             if (dot(d,d)<0.38*0.38) atomicAdd(bins[k*LAYERS+bin],1u);
@@ -98,10 +111,12 @@ void sample_water(uint lane,vec3 c,vec3 extent) {
     barrier();
     if (lane<4u) {
         float height=0.0;
+        float spacing=params.kernel.w;
+        float fill_per_hit=spacing*spacing*spacing/(3.14159*0.38*0.38*layer_height);
         for (uint j=0u;j<LAYERS;++j) {
-            uint hits=bins[lane*LAYERS+j];
-            if (hits>=4u && (j==0u || bins[lane*LAYERS+j-1u]>=4u))
-                height=(float(j)+clamp(float(hits)/15.0,0.2,1.0))*params.kernel.w;
+            float fill=float(bins[lane*LAYERS+j])*fill_per_hit;
+            if (fill>=0.20 && (j==0u || float(bins[lane*LAYERS+j-1u])*fill_per_hit>=0.20))
+                height=(float(j)+clamp(fill/0.85,0.2,1.0))*layer_height;
         }
         surface[lane]=height;
     }
@@ -160,7 +175,7 @@ void move_cube(uint lane) {
     float wet=level>0.0 ? clamp(0.5+(level-point.y)/(0.5*extent.y),0.0,1.0) : 0.0;
     vec3 flow=water_motion[0].xyz/max(water_motion[0].w,1.0);
     vec3 slip=flow-v-cross(omega,arm);
-    vec3 acceleration=wet/density*(vec3(0,9.81,0)+(1.35+0.72*length(slip))*slip);
+    vec3 acceleration=wet/density*(vec3(0,params.dynamics.x,0)+(params.block_drag.x+params.block_drag.y*length(slip))*slip);
     forces[lane]=vec4(acceleration,wet);
     moments[lane]=vec4(cross(arm,acceleration),level);
     barrier();
@@ -170,9 +185,9 @@ void move_cube(uint lane) {
     }
     if (lane==0u) {
         float fraction=forces[0].w/64.0;
-        v+=dt*(vec3(0,-9.81,0)+forces[0].xyz/64.0);
+        v+=dt*(vec3(0,-params.dynamics.x,0)+forces[0].xyz/64.0);
         omega+=dt*(1.5/(h*h))*moments[0].xyz/64.0;
-        omega*=exp(-dt*(0.04+2.0*fraction));
+        omega*=exp(-dt*(0.04+params.block_drag.z*fraction));
         basis=advance_basis(basis,omega,dt);
         c+=dt*v;
         collide_tank(basis,h,c,v,omega);
@@ -301,7 +316,8 @@ void solve(uint i, bool density_pass) {
                     gradient_sum_sq += dot(grad,grad);
                 } else {
                     float ratio = w / 0.753571; // Poly6 at 0.3h
-                    float tensile = -0.00035 * ratio*ratio*ratio*ratio;
+                    // Lambda has units of length squared with this kernel normalization.
+                    float tensile = -params.dynamics.z * h*h * ratio*ratio*ratio*ratio;
                     shift += (own_lambda + lambda[j] + tensile) * grad;
                     if (params.operation.x == COHESIVE_DELTA) {
                         // Akinci's compact cohesion kernel, scaled to unit peak at q=1/2.
@@ -310,8 +326,8 @@ void solve(uint i, bool density_pass) {
                         float strength = a*a*a;
                         if (q<0.5) strength=2.0*strength-1.0;
                         float dt=params.kernel.z;
-                        transport -= dt*dt*cohesion_acceleration*strength*d*inversesqrt(max(r2,1e-12));
-                        transport += dt*xsph_blend*w*inv_rest*(particles[j].velocity.xyz-particles[i].velocity.xyz);
+                        transport -= dt*dt*params.flow.y*strength*d*inversesqrt(max(r2,1e-12));
+                        transport += dt*params.flow.x*w*inv_rest*(particles[j].velocity.xyz-particles[i].velocity.xyz);
                     }
                 }
             }
@@ -328,12 +344,14 @@ void solve(uint i, bool density_pass) {
     wall_support(far_wall.z, vec3(0,0,-1), wall_fraction, wall_gradient);
     if (density_pass) {
         gradient_sum += wall_gradient;
-        float compression = max(density * inv_rest + wall_fraction - 1.0, 0.0);
-        lambda[i] = -compression / (gradient_sum_sq + dot(gradient_sum,gradient_sum) + 0.5);
+        float relative_density = density * inv_rest + wall_fraction;
+        correction[i].w = relative_density;
+        float compression = max(relative_density - 1.0, 0.0);
+        lambda[i] = -compression / (gradient_sum_sq + dot(gradient_sum,gradient_sum) + params.dynamics.w/(h*h));
     } else {
         shift += own_lambda * wall_gradient + transport;
         float limit = 0.3 * params.kernel.w;
-        correction[i] = vec4(shift * min(1.0, limit / max(length(shift), 1e-8)), 0);
+        correction[i].xyz = shift * min(1.0, limit / max(length(shift), 1e-8));
     }
 }
 
@@ -348,9 +366,11 @@ void main() {
     }
     if (i >= params.grid_count.w) return;
     float dt = params.kernel.z;
-    if (pass == PREDICT) {
+    if (pass == SEED_PREDICTION) {
+        predicted[i] = particles[i].position;
+    } else if (pass == PREDICT) {
         vec3 p = particles[i].position.xyz;
-        vec3 v = particles[i].velocity.xyz + vec3(0,-9.81,0) * dt;
+        vec3 v = glass_velocity(p, particles[i].velocity.xyz + vec3(0,-params.dynamics.x,0)*dt, dt);
         p = in_tank(p + dt*v);
         vec3 push = cube_separation(p);
         correction[params.grid_count.w+i] = vec4(push,0);
@@ -374,15 +394,15 @@ void main() {
             v += impulse-contact;
             correction[params.grid_count.w+i].xyz = impulse;
         }
-        // Slight damping at the tank floor dissipates tangential contact motion.
-        if (predicted[i].y <= params.extent_radius.w + 0.001) v.xz *= 0.985;
-        particles[i].velocity = vec4(v * 0.999, 0);
+        particles[i].velocity = vec4(v * params.dynamics.y, 0);
         particles[i].position = predicted[i];
     } else if (pass == DRAW) {
         vec3 p = particles[i].position.xyz;
-        // Godot 3D MultiMesh instance layout: three row-major vec4s (transform only).
-        rows[3u*i] = vec4(1,0,0,p.x);
-        rows[3u*i+1u] = vec4(0,1,0,p.y);
-        rows[3u*i+2u] = vec4(0,0,1,p.z);
+        // Three transform rows followed by INSTANCE_CUSTOM for the particle shader.
+        vec3 v = particles[i].velocity.xyz;
+        rows[4u*i] = vec4(1,0,0,p.x);
+        rows[4u*i+1u] = vec4(0,1,0,p.y);
+        rows[4u*i+2u] = vec4(0,0,1,p.z);
+        rows[4u*i+3u] = vec4(length(v), v.y, correction[i].w, 0);
     }
 }

@@ -1,14 +1,22 @@
 # Godot 粒子水
 
-用 Godot 4.7.2 .NET 的 RenderingDevice 在 GPU 上模拟 2,400 颗水粒子。相邻水滴可以靠拢、形成液桥并合并。水面由邻域粒子的三维密度场重建。切到粒子视图，可以逐帧比较同一次溃坝或方块入水。
+用 Godot 4.7.2 .NET 在 GPU 上模拟 19,200 颗水粒子。相比 v0.1.0，粒子间距从 0.16 减至 0.08，水量相同，孤立飞滴的直径约减半。相邻水滴可以靠拢、形成液桥并合并。水面由邻域粒子的三维密度场重建。切到粒子视图，可以逐帧比较同一次溃坝或方块入水。
+
+![相同机位与裁切，开闸后第 150 步的飞溅对比](docs/droplet-resolution.png)
+
+浪尖的水片按邻近粒子的分布和速度差重建。四面玻璃和缸底对近壁水粒子施加短程吸引与沿壁阻尼。下图左、中两幅使用同一份粒子快照，右图是启用玻璃作用后重新开闸的第 150 步。
+
+![浪尖重建与玻璃近壁作用的实机对比](docs/wave-rim.png)
 
 ![双滴相碰时形成液桥的实机慢放](docs/liquid-bridge.gif)
 
-[Windows x64 试玩包](https://github.com/ReedZhu37/godot-particle-water/releases/download/v0.1.0/DamBreak-Windows-x64.zip) · [完整实机视频](https://github.com/ReedZhu37/godot-particle-water/releases/download/v0.1.0/liquid-bridge-demo.mp4)
+[v0.1.0 Windows x64 试玩包](https://github.com/ReedZhu37/godot-particle-water/releases/download/v0.1.0/DamBreak-Windows-x64.zip) · [v0.1.0 实机视频](https://github.com/ReedZhu37/godot-particle-water/releases/download/v0.1.0/liquid-bridge-demo.mp4)
 
 ## 运行
 
 安装 Godot 4.7.2 .NET 和支持构建 net8.0 的 .NET SDK。用编辑器导入根目录的 `project.godot`，等待着色器导入完成，按 F5。项目使用 Forward+、C# 和 GLSL 计算着色器。
+
+画面右侧的悬浮按钮可以拖到任意位置，松手即可放置，下次启动会记住位置。轻点按钮打开调试菜单，再点一次或点菜单外即可收起。「模拟」提供播放、暂停和单步，「场景与液体」可切换实验和预设，「视图」可切换水面和粒子着色，「方块」用于选择材质和投掷。高级参数可从菜单中的「打开控制台」调整。
 
 | 操作 | 按键 |
 | --- | --- |
@@ -20,5 +28,40 @@
 | 投掷方块 | B，或左键点击水箱选点 |
 | 恢复初始水柱 | R |
 | 旋转、缩放 | 右键拖动、滚轮 |
+| 打开或关闭 LimboConsole | Esc 下方的反引号键 |
 
-已在 Apple M5 上通过 Metal 和 Vulkan 的溃坝、液桥形成与断开、方块沉浮及遮挡测试。Windows x64 使用官方 .NET 模板导出，尚待 Windows 真机验证。[求解器、水面重建与验证命令](README.txt)
+按 **V** 进入粒子视图，默认按流速着色。打开悬浮菜单中的「视图」可查看固定色标或切换物理量。蓝色粒子较慢，黄色粒子较快。选择「垂直速度」可用蓝、白、红分辨下落、垂直速度为零和上升。选择「相对密度」可查看求解器最近一次密度约束估算，蓝色表示粒子较稀疏，白色接近静止参考密度，红色表示局部受压。暂停后可用 **N** 单步比较。同一菜单可以切回原始水色。
+
+## 在游戏里调水感
+
+悬浮菜单中「场景与液体」的液体选项和 LimboConsole 的 `water profile` 指令共用同一组预设。开闸后可以随时切换。要比较同一初态，选好液体后按 R，再按空格开闸。
+
+| 液体 | 控制台指令 | 适合观察 |
+| --- | --- | --- |
+| 清水（默认） | `water profile water` | 当前水槽的溃坝、回流与飞溅 |
+| 轻流水 | `water profile light_water` | 较弱的内聚和贴壁阻力，水流更容易散开 |
+| 糖浆 | `water profile syrup` | 较慢的铺展，以及方块入液后的减速 |
+| 蜂蜜 | `water profile honey` | 高黏性、强沿壁阻力下的整体流动 |
+
+![相同水柱开闸后第 100 步的清水、糖浆与蜂蜜](docs/liquid-profiles.png)
+
+每份配置包含黏性、内聚、整体阻尼、玻璃吸附、沿壁阻力，以及方块受到的线性、二次和旋转阻力。数值按此水槽的尺度调校，用于对比流动手感。重力、方块材质、求解精度和水面外观可独立调节。输入 `water profile` 可查看当前配置和可选名称，Tab 可补全。微调液体参数后，菜单会显示与当前数值相符的预设或「自定义」。
+
+在 Godot 编辑器中打开 [Profiles](Profiles) 内的 `.tres` 即可编辑预设。要新增液体，复制一份资源，用唯一英文文件名作为控制台名称，在 Inspector 的 Resource Name 中填写显示名，再拖入 Tank 根节点的 Liquid Profiles 数组。数组中第一份有效配置用于启动与 `water reset`。运行时微调只在当前游戏会话中生效。
+
+| 想调整的效果 | 指令示例 |
+| --- | --- |
+| 减少水粒子之间的速度平滑 | `water set viscosity 0.006` |
+| 让水滴更容易散开 | `water set cohesion 1.6` |
+| 让水沿玻璃滑得更快 | `water set glass_drag 0.5` |
+| 减弱水对玻璃的吸附 | `water set glass_adhesion 1.2` |
+| 查看所有参数、当前值、默认值和范围 | `water list` |
+| 查询或恢复单个参数 | `water get viscosity`、`water set viscosity default` |
+| 在相同初态下比较两组参数 | `water scene dam`，然后 `water play` |
+| 恢复全部默认参数 | `water reset` |
+
+`viscosity` 是每步 XSPH 速度平滑系数。原有的 `water preset light` 和 `water preset original` 仍只切换五项流动与贴壁参数，便于单独保留方块阻力的实验值。输入 `commands` 查看场景、视图、投掷、暂停与单步指令。
+
+参数在本次运行中有效，按 R 或切换实验场景会保留设置。`water set resolution 1`、`2`、`3` 分别使用 2,400、8,100、19,200 个粒子。切换粒子档位需要重建 GPU 缓冲区，会从关闸水柱重新开始。默认使用第 3 档。[LimboConsole v0.8.0](https://github.com/limbonaut/limbo_console/releases/tag/v0.8.0)
+
+19,200 粒子版本已在 Windows、Direct3D 12、RTX 5080 Laptop GPU 上通过溃坝、液桥形成与断开、方块沉浮及遮挡测试。[求解器、水面重建与验证命令](README.txt)

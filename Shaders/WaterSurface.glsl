@@ -10,9 +10,9 @@ layout(push_constant,std430) uniform Camera {
     vec4 scale_clip;   // world units per pixel, near, far
     vec4 tank;         // box dimensions and rest particle spacing
     vec4 frame;        // pass, width, height
+    vec4 optics;       // isovalue, refraction, absorption, highlight
 } pc;
 
-const float iso=0.42;
 float opaque_depth(ivec2 p) {
     return mix(pc.scale_clip.w,pc.scale_clip.z,texelFetch(scene_depth,p,0).r);
 }
@@ -22,6 +22,7 @@ void main() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy), size=ivec2(pc.frame.yz);
     if(any(greaterThanEqual(p,size))) return;
     if(pc.frame.x<0.5) { imageStore(background,p,imageLoad(scene,p)); return; }
+    float iso=pc.optics.x;
 
     vec2 xy=(vec2(p)+0.5-0.5*vec2(size))*pc.scale_clip.xy;
     vec3 origin=vec3(pc.right.w,pc.up.w,pc.back.w)+pc.right.xyz*xy.x-pc.up.xyz*xy.y;
@@ -75,13 +76,13 @@ void main() {
     vec3 sky=mix(vec3(0.045,0.12,0.18),vec3(0.66,0.91,1.08),smoothstep(-0.48,0.42,reflected.y));
     float highlight=max(0.0,dot(reflected,normalize(vec3(-0.36,0.69,-0.62))));
     float glint=0.27*pow(highlight,12.0)+0.65*pow(highlight,96.0);
-    vec2 bend=vec2(-dot(n,pc.right.xyz),dot(n,pc.up.xyz))*(0.095*min(1.0,thickness))/pc.scale_clip.xy;
+    vec2 bend=vec2(-dot(n,pc.right.xyz),dot(n,pc.up.xyz))*(pc.optics.y*min(1.0,thickness))/pc.scale_clip.xy;
     ivec2 sample_at=clamp(p+ivec2(round(bend)),ivec2(0),size-1);
     if(opaque_depth(sample_at)<front) sample_at=p;
-    vec3 trans=exp(-vec3(2.00,0.84,0.54)*thickness);
+    vec3 trans=exp(-vec3(2.00,0.84,0.54)*thickness*pc.optics.z);
     vec3 deep=vec3(0.017,0.33,0.46)*(0.70+0.30*max(n.y,0.0));
     vec3 water=imageLoad(background,sample_at).rgb*trans+deep*(1.0-trans);
-    vec3 color=mix(water,sky,fresnel)+glint*vec3(0.79,0.91,1.0)*0.52;
+    vec3 color=mix(water,sky,fresnel)+glint*vec3(0.79,0.91,1.0)*pc.optics.w;
     vec4 original=imageLoad(background,p);
     float coverage=smoothstep(0.0,max(0.016,pc.scale_clip.y*2.0),thickness);
     imageStore(scene,p,vec4(mix(original.rgb,color,coverage),original.a));

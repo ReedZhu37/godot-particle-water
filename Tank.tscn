@@ -1,6 +1,12 @@
-[gd_scene load_steps=2 format=3]
+[gd_scene load_steps=7 format=3]
 
 [ext_resource type="Script" path="res://DamBreak.cs" id="1"]
+[ext_resource type="Script" path="res://LiquidProfile.cs" id="profile"]
+[ext_resource type="Resource" path="res://Profiles/water.tres" id="water"]
+[ext_resource type="Resource" path="res://Profiles/light_water.tres" id="light_water"]
+[ext_resource type="Resource" path="res://Profiles/syrup.tres" id="syrup"]
+[ext_resource type="Resource" path="res://Profiles/honey.tres" id="honey"]
 
 [node name="Tank" type="Node3D"]
 script = ExtResource("1")
+LiquidProfiles = Array[ExtResource("profile")]([ExtResource("water"), ExtResource("light_water"), ExtResource("syrup"), ExtResource("honey")])
