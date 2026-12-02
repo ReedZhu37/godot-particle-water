@@ -31,11 +31,15 @@ layout(set = 0, binding = 11, std430) restrict buffer Contacts { vec4 contacts[]
 layout(set = 0, binding = 12, std430) restrict buffer InsertionOrder { Particle canonical[]; };
 layout(set = 0, binding = 13, std430) restrict buffer ParticleIds { uint particle_ids[]; };
 layout(set = 0, binding = 14, std430) restrict buffer SortCells { uint next_slot; uint cell_slots[]; };
+const uint LAYERS=40u; // 6.4-unit tank at 0.16 units per buoyancy sample.
+const uint PROBE_BINS=4u*LAYERS;
+struct BlockPartial { uint bins[PROBE_BINS]; vec4 sum; vec4 moment; };
+layout(set = 0, binding = 15, std430) restrict buffer BlockPartials { BlockPartial partials[]; };
 layout(push_constant, std430) uniform Parameters {
     uvec4 grid_count;    // grid dimensions and number of particles
     vec4 extent_radius;  // tank dimensions and particle collision radius
     vec4 kernel;         // support radius, inverse rest density, dt, lattice spacing
-    uvec4 operation;
+    uvec4 operation;     // pass, live blocks, workgroups per block, reserved
     vec4 flow;           // XSPH blend, cohesion acceleration, glass adhesion, glass drag
     vec4 dynamics;       // gravity, per-step velocity retention, artificial pressure, relaxation
     vec4 block_drag;     // linear, quadratic and angular water resistance
@@ -48,6 +52,7 @@ const uint SEED_PREDICTION = 11u;
 const uint PICK_CUBE = 12u;
 const uint COLLIDE_BLOCKS = 16u, DRAW_BLOCKS = 17u;
 const uint COUNT_CELLS = 18u, ALLOCATE_CELLS = 19u, GATHER_PARTICLES = 20u;
+const uint SAMPLE_BLOCK_WATER = 21u, SUM_BLOCK_CONTACTS = 22u;
 const uint EMPTY = 0xffffffffu;
 const uint PREDICT = 0u, CLEAR_GRID = 1u, BUILD_GRID = 2u, DENSITY = 3u,
            DELTA = 4u, APPLY = 5u, COMMIT = 6u, DRAW = 7u, MOVE_CUBE = 8u, REACT_CUBE = 9u;
@@ -135,9 +140,8 @@ mat3 advance_basis(mat3 basis,vec3 omega,float dt) {
 
 // Four local water columns. Probe dimensions are fixed in world units.
 // Ignore isolated spray. Sampling beside the box keeps the displaced cavity out of the estimate.
-const uint LAYERS=40u; // 6.4-unit tank at 0.16 units per buoyancy sample.
 const float layer_height=0.16;
-shared uint bins[4u*LAYERS];
+shared uint bins[PROBE_BINS];
 shared vec4 water_motion[64], forces[64], moments[64];
 shared float surface[4];
 
@@ -147,13 +151,26 @@ vec2 probe_xz(uint probe,vec3 c,vec3 extent) {
     return clamp(c.xz+side*reach,vec2(0.25),params.extent_radius.xz-0.25);
 }
 
-void sample_water(uint lane,vec3 c,vec3 extent) {
-    for (uint k=lane;k<4u*LAYERS;k+=64u) bins[k]=0u;
+void reduce_flow(uint lane,vec4 sum) {
+    water_motion[lane]=sum;
+    barrier();
+    for (uint stride=32u;stride>0u;stride>>=1u) {
+        if (lane<stride) water_motion[lane]+=water_motion[lane+stride];
+        barrier();
+    }
+}
+
+// Each workgroup reads a disjoint stripe of particles for one block.
+void sample_block_water(uint id,uint group,uint lane) {
+    uint groups=params.operation.z;
+    uint slot=id*groups+group;
+    vec3 c=cube_center(id), extent=box_extent(cube_basis(id),blocks[id].rows[3].w);
+    for (uint k=lane;k<PROBE_BINS;k+=64u) bins[k]=0u;
     barrier();
     vec2 probes[4];
     for (uint s=0u;s<4u;++s) probes[s]=probe_xz(s,c,extent);
     vec4 local_flow=vec4(0);
-    for (uint i=lane;i<params.grid_count.w;i+=64u) {
+    for (uint i=group*64u+lane;i<params.grid_count.w;i+=64u*groups) {
         vec3 p=particles[i].position.xyz;
         vec2 delta=p.xz-c.xz;
         if (any(greaterThan(abs(delta),extent.xz+0.65))) continue;
@@ -166,8 +183,22 @@ void sample_water(uint lane,vec3 c,vec3 extent) {
         float weight=max(0.0,1.0-dist/params.kernel.x);
         local_flow+=vec4(particles[i].velocity.xyz,1)*weight;
     }
-    water_motion[lane]=local_flow;
-    barrier();
+    reduce_flow(lane,local_flow);
+    for(uint k=lane;k<PROBE_BINS;k+=64u) partials[slot].bins[k]=bins[k];
+    if(lane==0u) partials[slot].sum=water_motion[0];
+}
+
+// Sum the integer histograms before applying the original water-column fill threshold.
+void collect_block_water(uint id,uint lane) {
+    uint groups=params.operation.z, first=id*groups;
+    for(uint k=lane;k<PROBE_BINS;k+=64u) {
+        uint hits=0u;
+        for(uint g=0u;g<groups;g++) hits+=partials[first+g].bins[k];
+        bins[k]=hits;
+    }
+    vec4 flow=vec4(0);
+    for(uint g=lane;g<groups;g+=64u) flow+=partials[first+g].sum;
+    reduce_flow(lane,flow);
     if (lane<4u) {
         float height=0.0;
         float spacing=params.kernel.w;
@@ -179,10 +210,7 @@ void sample_water(uint lane,vec3 c,vec3 extent) {
         }
         surface[lane]=height;
     }
-    for (uint stride=32u;stride>0u;stride>>=1u) {
-        if (lane<stride) water_motion[lane]+=water_motion[lane+stride];
-        barrier();
-    }
+    barrier();
 }
 
 void wall_impulse(vec3 r,vec3 n,float inv_inertia,vec2 material,inout vec3 v,inout vec3 omega) {
@@ -218,12 +246,22 @@ void collide_tank(mat3 basis,float h,vec2 material,inout vec3 c,inout vec3 v,ino
     }
 }
 
+void reduce_load(uint lane,vec4 force,vec4 moment) {
+    forces[lane]=force;
+    moments[lane]=moment;
+    barrier();
+    for (uint stride=32u;stride>0u;stride>>=1u) {
+        if (lane<stride) { forces[lane]+=forces[lane+stride]; moments[lane]+=moments[lane+stride]; }
+        barrier();
+    }
+}
+
 void move_cube(uint id,uint lane) {
     float dt=params.kernel.z,h=blocks[id].rows[3].w, density=blocks[id].angular_density.w;
     vec3 c=cube_center(id), v=blocks[id].rows[3].xyz, omega=blocks[id].angular_density.xyz;
     mat3 basis=cube_basis(id);
     vec3 extent=box_extent(basis,h);
-    sample_water(lane,c,extent);
+    collect_block_water(id,lane);
     // 4x4x4 equal-volume samples integrate displaced volume and its moment about the centre of mass.
     vec3 sample_index=vec3(lane%4u,(lane/4u)%4u,lane/16u);
     vec3 arm=basis*((sample_index-1.5)*(0.5*h));
@@ -235,13 +273,7 @@ void move_cube(uint id,uint lane) {
     vec3 flow=water_motion[0].xyz/max(water_motion[0].w,1.0);
     vec3 slip=flow-v-cross(omega,arm);
     vec3 acceleration=wet/density*(vec3(0,params.dynamics.x,0)+(params.block_drag.x+params.block_drag.y*length(slip))*slip);
-    forces[lane]=vec4(acceleration,wet);
-    moments[lane]=vec4(cross(arm,acceleration),level);
-    barrier();
-    for (uint stride=32u;stride>0u;stride>>=1u) {
-        if (lane<stride) { forces[lane]+=forces[lane+stride]; moments[lane]+=moments[lane+stride]; }
-        barrier();
-    }
+    reduce_load(lane,vec4(acceleration,wet),vec4(cross(arm,acceleration),level));
     if (lane==0u) {
         float fraction=forces[0].w/64.0;
         v+=dt*(vec3(0,-params.dynamics.x,0)+forces[0].xyz/64.0);
@@ -428,11 +460,11 @@ vec3 cube_separation(uint id,vec3 p) {
     return best;
 }
 
-void react_cube(uint id,uint lane) {
-    uint count=params.grid_count.w;
+void sum_block_contacts(uint id,uint group,uint lane) {
+    uint count=params.grid_count.w, groups=params.operation.z;
     vec3 c=cube_center(id),v=blocks[id].rows[3].xyz,omega=blocks[id].angular_density.xyz;
     vec4 sum=vec4(0); vec3 torque=vec3(0);
-    for(uint j=lane;j<count;j+=64u) {
+    for(uint j=group*64u+lane;j<count;j+=64u*groups) {
         vec3 impulse=contacts[id*count+j].xyz;
         float magnitude=length(impulse);
         if(magnitude<1e-5) continue;
@@ -443,12 +475,22 @@ void react_cube(uint id,uint lane) {
         sum.xyz+=impact; sum.w+=min(1.0,length(impact));
         torque+=cross(arm,impact);
     }
-    forces[lane]=sum; moments[lane]=vec4(torque,0);
-    barrier();
-    for(uint stride=32u;stride>0u;stride>>=1u) {
-        if(lane<stride){forces[lane]+=forces[lane+stride];moments[lane]+=moments[lane+stride];}
-        barrier();
+    reduce_load(lane,sum,vec4(torque,0));
+    if(lane==0u) {
+        uint slot=id*groups+group;
+        partials[slot].sum=forces[0];
+        partials[slot].moment=moments[0];
     }
+}
+
+void react_cube(uint id,uint lane) {
+    uint groups=params.operation.z, first=id*groups;
+    vec4 sum=vec4(0), moment=vec4(0);
+    for(uint g=lane;g<groups;g+=64u) {
+        sum+=partials[first+g].sum;
+        moment+=partials[first+g].moment;
+    }
+    reduce_load(lane,sum,moment);
     if(lane==0u) {
         float h=blocks[id].rows[3].w, edge=2.0*h/params.kernel.w;
         float effective_mass=blocks[id].angular_density.w*edge*edge*edge+forces[0].w;
@@ -701,6 +743,8 @@ void main() {
         }
         return;
     }
+    if (pass == SAMPLE_BLOCK_WATER) { sample_block_water(gl_WorkGroupID.y,gl_WorkGroupID.x,gl_LocalInvocationID.x); return; }
+    if (pass == SUM_BLOCK_CONTACTS) { sum_block_contacts(gl_WorkGroupID.y,gl_WorkGroupID.x,gl_LocalInvocationID.x); return; }
     if (pass == MOVE_CUBE) { move_cube(gl_WorkGroupID.x,gl_LocalInvocationID.x); return; }
     if (pass == REACT_CUBE) { react_cube(gl_WorkGroupID.x,gl_LocalInvocationID.x); return; }
     if (pass == COLLIDE_BLOCKS) { if (i==0u) collide_blocks(); return; }

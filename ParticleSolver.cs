@@ -32,7 +32,11 @@ internal sealed class ParticleSolver
     public const float GateX = 1.92f;
     public const float CubeHalf = 0.43f;
     private const int BodyBytes = 7 * 16; // Three transform rows, velocity/size, spin/density, hydro, contact/material.
-    private enum Pass { Predict, ClearGrid, BuildGrid, Density, Delta, Apply, Commit, Draw, MoveCube, ReactCube, CohesiveDelta, SeedPrediction, PickCube, RawNormals, SmoothNormals, CapillaryForce, CollideBlocks, DrawBlocks, CountCells, AllocateCells, GatherParticles }
+    // One partial per workgroup and block. The shader stores 4 x 40 height bins and two vec4 sums.
+    private const int MaxGroupsPerBlock = 128;
+    private const int BlockPartialBytes = 4 * 40 * sizeof(uint) + 2 * 16;
+    private int BlockGroups => Math.Min(MaxGroupsPerBlock, (Count + 63) / 64);
+    private enum Pass { Predict, ClearGrid, BuildGrid, Density, Delta, Apply, Commit, Draw, MoveCube, ReactCube, CohesiveDelta, SeedPrediction, PickCube, RawNormals, SmoothNormals, CapillaryForce, CollideBlocks, DrawBlocks, CountCells, AllocateCells, GatherParticles, SampleBlockWater, SumBlockContacts }
 
     private readonly Vector3I _grid;
     private readonly List<Rid> _owned = new();
@@ -41,7 +45,7 @@ internal sealed class ParticleSolver
     private readonly List<BlockMaterial> _materials = new();
     private readonly byte[][] _constants = new byte[Enum.GetValues<Pass>().Length][];
     private RD _rd = null!;
-    private Rid _shader, _pipeline, _set, _state, _bodies, _contacts, _grab;
+    private Rid _shader, _pipeline, _set, _state, _bodies, _contacts, _grab, _blockPartials;
     private Rid[] _resources = null!;
     // The public snapshot keeps insertion order. The working state groups nearby particles
     // so neighboring GPU lanes can reuse the same cells during solver and surface passes.
@@ -138,7 +142,7 @@ internal sealed class ParticleSolver
         _sortCellCount = sortGrid.X * sortGrid.Y * sortGrid.Z;
         _sortCells = Buffer((_sortCellCount + 1) * 4);
         _resources = new Rid[] { _workingState, Buffer(capacity*16), Buffer(capacity*4), Buffer(capacity*16),
-            Buffer(_grid.X*_grid.Y*_grid.Z*4), Buffer(capacity*4), transforms, default, _grab, Buffer(capacity*48), default, default, _state, _particleIds, _sortCells };
+            Buffer(_grid.X*_grid.Y*_grid.Z*4), Buffer(capacity*4), transforms, default, _grab, Buffer(capacity*48), default, default, _state, _particleIds, _sortCells, default };
         ResizeBlocks(cubeMesh,TankView.InitialBlockCapacity);
         ApplySettings(_settings);
         Reset();
@@ -150,15 +154,18 @@ internal sealed class ParticleSolver
         if (!renderBuffer.IsValid) throw new InvalidOperationException("无法取得方块实例缓冲区。");
         var bodies = Own(_rd.StorageBufferCreate(checked((uint)capacity * BodyBytes)));
         var contacts = Own(_rd.StorageBufferCreate(checked((uint)capacity * (uint)Grid.Capacity * 16)));
+        var partials = Own(_rd.StorageBufferCreate(checked((uint)capacity * MaxGroupsPerBlock * BlockPartialBytes)));
         if (_bodies.IsValid) {
             _rd.BufferCopy(_bodies,bodies,0,0,(uint)(_materials.Count * BodyBytes));
             FreeOwned(_set);
             FreeOwned(_bodies);
             FreeOwned(_contacts);
+            FreeOwned(_blockPartials);
         }
         _resources[7] = renderBuffer;
         _resources[10] = _bodies = bodies;
         _resources[11] = _contacts = contacts;
+        _resources[15] = _blockPartials = partials;
         var uniforms = new Godot.Collections.Array<RDUniform>();
         for (int i = 0; i < _resources.Length; i++)
         {
@@ -178,7 +185,7 @@ internal sealed class ParticleSolver
             uint U(float f) => BitConverter.SingleToUInt32Bits(f);
             uint[] words = { (uint)_grid.X, (uint)_grid.Y, (uint)_grid.Z, (uint)Count,
                 U(Tank.X), U(Tank.Y), U(Tank.Z), U(Grid.Radius), U(Support), U(invRest), U(Dt),
-                U(Spacing), (uint)pass, (uint)_materials.Count, 0, 0,
+                U(Spacing), (uint)pass, (uint)_materials.Count, (uint)BlockGroups, 0,
                 U(settings[WaterSettings.Viscosity]), U(settings[WaterSettings.Cohesion]),
                 U(settings[WaterSettings.GlassAdhesion]), U(settings[WaterSettings.GlassDrag]),
                 U(settings[WaterSettings.Gravity]), U(MathF.Exp(-Dt*settings[WaterSettings.Damping])),
@@ -223,8 +230,10 @@ internal sealed class ParticleSolver
     private void SetCount(int count)
     {
         Count=count;
-        foreach(var constants in _constants)
+        foreach(var constants in _constants) {
             BitConverter.TryWriteBytes(constants.AsSpan(3*sizeof(uint)),(uint)count);
+            BitConverter.TryWriteBytes(constants.AsSpan(14*sizeof(uint)),(uint)BlockGroups);
+        }
     }
 
     // Read positions only on a placement click, so a paused or rapidly repeated click
@@ -371,7 +380,10 @@ internal sealed class ParticleSolver
         }
         for (int s = 0; s < steps; s++)
         {
-            if (_materials.Count > 0) Dispatch(list, Pass.MoveCube);
+            if (_materials.Count > 0) {
+                Dispatch(list, Pass.SampleBlockWater);
+                Dispatch(list, Pass.MoveCube);
+            }
             if (_materials.Count > 1) Dispatch(list, Pass.CollideBlocks);
             Dispatch(list, Pass.Predict);
             for (int iteration = 0; iteration < (int)_settings[WaterSettings.Iterations]; iteration++)
@@ -389,7 +401,10 @@ internal sealed class ParticleSolver
                 Dispatch(list, Pass.Apply);
             }
             Dispatch(list, Pass.Commit);
-            if (_materials.Count > 0) Dispatch(list, Pass.ReactCube);
+            if (_materials.Count > 0) {
+                Dispatch(list, Pass.SumBlockContacts);
+                Dispatch(list, Pass.ReactCube);
+            }
         }
         if (_materials.Count > 0) Dispatch(list, Pass.DrawBlocks);
         Dispatch(list, Pass.Draw);
@@ -403,12 +418,14 @@ internal sealed class ParticleSolver
             Pass.AllocateCells => _sortCellCount,
             Pass.ClearGrid => _grid.X * _grid.Y * _grid.Z,
             Pass.MoveCube or Pass.ReactCube => 64 * _materials.Count,
+            Pass.SampleBlockWater or Pass.SumBlockContacts => 64 * BlockGroups,
             Pass.PickCube or Pass.CollideBlocks => 1,
             Pass.DrawBlocks => _materials.Count,
             _ => Count
         };
         _rd.ComputeListSetPushConstant(list, args, (uint)args.Length);
-        _rd.ComputeListDispatch(list, (uint)((items + 63) / 64), 1, 1);
+        uint rows = pass is Pass.SampleBlockWater or Pass.SumBlockContacts ? (uint)_materials.Count : 1;
+        _rd.ComputeListDispatch(list, (uint)((items + 63) / 64), rows, 1);
         if (pass != Pass.Draw) _rd.ComputeListAddBarrier(list);
     }
 
