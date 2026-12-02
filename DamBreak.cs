@@ -56,7 +56,8 @@ public partial class DamBreak : Node3D
         bool dropStudy=angleStudy && !args.Contains("--basin");
         float sampleSpacing=dropStudy ? (args.Contains("--fine") ? 0.04f : 0.08f) : 0;
         _solver=new ParticleSolver(SessionSettings, dropStudy ? ContactAngleCheck.SphericalCap(sampleSpacing,90) : null,sampleSpacing);
-        _checking = angleStudy || args.Contains("--verify") || args.Contains("--verify-surface") || args.Contains("--verify-blocks") || args.Contains("--verify-toon");
+        _checking = angleStudy || args.Contains("--verify") || args.Contains("--verify-surface") || args.Contains("--verify-blocks") ||
+            args.Contains("--verify-toon") || args.Contains("--study-water-entry");
         VerificationControlsClock = _checking;
         _view = new TankView(this);
         _controller = new TankController(this, _view, _solver);
@@ -107,6 +108,7 @@ public partial class DamBreak : Node3D
                     GetTree().Quit();
                     return;
                 }
+                if (OS.GetCmdlineUserArgs().Contains("--study-water-entry")) await SurfaceCheck.CompareStyles(this, entryStudy: true);
                 if (OS.GetCmdlineUserArgs().Contains("--verify-toon")) await SurfaceCheck.CompareStyles(this);
                 if (OS.GetCmdlineUserArgs().Contains("--verify-surface")) await SurfaceCheck.Run(this);
                 if (OS.GetCmdlineUserArgs().Contains("--verify")) await SolverCheck.Run(this);

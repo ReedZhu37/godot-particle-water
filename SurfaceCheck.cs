@@ -169,7 +169,7 @@ internal static class SurfaceCheck
         GD.Print($"SURFACE_OK wet={wet:F3} dry={empty:F3} toggle={modeDelta:F3} airborne={airDelta:F3} underwater={underwater:F3} resized={rotated:F3}");
     }
 
-    internal static async Task CompareStyles(DamBreak scene)
+    internal static async Task CompareStyles(DamBreak scene, bool entryStudy = false)
     {
         var viewport = scene.GetViewport();
         var dir = OS.GetCmdlineUserArgs().FirstOrDefault(s => s.StartsWith("--surface-frames="))?.Split('=', 2)[1];
@@ -211,6 +211,11 @@ internal static class SurfaceCheck
             GD.Print($"TOON_SWITCH_OK wet={waterDelta:F3} air={airDelta:F3} particles={before.Length / 8}");
         }
 
+        if (entryStudy)
+        {
+            await StudyPineEntry(scene, Capture);
+            return;
+        }
         await Pair("column", true);
         scene.Toggle();
         for (int step = 96; step <= 156; step += 3)
@@ -241,6 +246,47 @@ internal static class SurfaceCheck
         }
         scene.ResetTank();
         GD.Print("TOON_OK paired dam and pine impact");
+    }
+
+    private static async Task StudyPineEntry(DamBreak scene, Func<string, Task<Image>> capture)
+    {
+        scene.ResetWater(WaterStart.Basin);
+        scene.SelectMaterial(BlockMaterial.Pine);
+        scene.ThrowCube();
+        var water = (WaterSurface)scene.GetViewport().GetCamera3D().Compositor.CompositorEffects[0];
+        var full = water.Settings;
+        var plain = full.With(WaterSettings.SurfaceStrokes, 0f).With(WaterSettings.Glint, 0f);
+        void SetAppearance(WaterSettings settings) =>
+            RenderingServer.CallOnRenderThread(Callable.From(() => { water.Settings = settings; }));
+        scene.ToggleWaterStyle();
+        try
+        {
+            foreach (int step in new[] { 60, 72, 78, 84, 90, 96, 108, 120, 144, 180 })
+            {
+                scene.Advance(step - scene.StepCount);
+                var particles = await scene.ReadParticles();
+                var cube = await scene.ReadCube();
+                var dynamics = await scene.ReadDynamics();
+                string prefix = $"pine-{step:000}";
+                scene.ToggleSurface();
+                using var beads = await capture(prefix + "-particles");
+                scene.ToggleSurface();
+                SetAppearance(plain);
+                using var body = await capture(prefix + "-body");
+                SetAppearance(full);
+                using var styled = await capture(prefix + "-styled");
+                if (!particles.SequenceEqual(await scene.ReadParticles()) || !cube.SequenceEqual(await scene.ReadCube()))
+                    throw new InvalidOperationException($"采样时入水状态发生变化，步数 {step}");
+                GD.Print($"PINE_ENTRY step={step} center_y={cube[7]:F3} vy={cube[13]:F3} submerged={dynamics[4]:F3}");
+            }
+        }
+        finally
+        {
+            SetAppearance(full);
+            if (!scene.SurfaceVisible) scene.ToggleSurface();
+            scene.ToggleWaterStyle();
+            scene.ResetTank();
+        }
     }
 
     private static async Task CheckDrops(DamBreak scene,Func<string?,Task<Image>> shot)
