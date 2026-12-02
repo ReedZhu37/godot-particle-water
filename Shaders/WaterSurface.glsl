@@ -9,7 +9,7 @@ layout(push_constant,std430) uniform Camera {
     vec4 right,up,back; // camera axes; w components hold eye position
     vec4 scale_clip;   // world units per pixel, near, far
     vec4 tank;         // box dimensions and rest particle spacing
-    vec4 frame;        // pass, width, height
+    vec4 frame;        // pass, width, height, toon style
     vec4 optics;       // isovalue, refraction, absorption, highlight
 } pc;
 
@@ -17,6 +17,23 @@ float opaque_depth(ivec2 p) {
     return mix(pc.scale_clip.w,pc.scale_clip.z,texelFetch(scene_depth,p,0).r);
 }
 float value(vec3 uvw) { return textureLod(fluid_field,uvw,0).r; }
+
+// Flat pigment bands follow optical thickness. The free surface alone receives painted accents.
+vec3 toon_water(vec3 through, vec3 n, float thickness, bool on_wall, float cosine, float highlight) {
+    float depth = thickness * pc.optics.z;
+    float deep_band = smoothstep(0.48, 0.66, depth);
+    vec3 pigment = mix(vec3(0.085, 0.73, 0.74), vec3(0.012, 0.31, 0.55), deep_band);
+    float opacity = (0.38 + 0.44 * deep_band) * smoothstep(0.0, 0.07, depth);
+    vec3 body = mix(through, pigment, opacity);
+    if (on_wall) return body;
+
+    float top = smoothstep(0.46, 0.60, n.y);
+    body = mix(body, vec3(0.08, 0.69, 0.80), top * 0.62);
+    float rim = (1.0 - smoothstep(0.12, 0.27, cosine)) * smoothstep(0.0, 0.42, n.y);
+    float shine = smoothstep(0.945, 0.975, highlight);
+    float accent = max(0.78 * rim, shine) * clamp(pc.optics.w * 1.9, 0.0, 1.0);
+    return mix(body, vec3(0.83, 0.98, 1.0), accent);
+}
 
 void main() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy), size=ivec2(pc.frame.yz);
@@ -71,18 +88,27 @@ void main() {
         n=dot(gradient,gradient)>1e-10 ? -normalize(gradient) : pc.back.xyz;
     }
     float cosine=clamp(dot(n,pc.back.xyz),0.0,1.0);
-    float fresnel=0.0204+0.9796*pow(1.0-cosine,5.0);
+    bool toon = pc.frame.w > 0.5;
     vec3 reflected=reflect(-pc.back.xyz,n);
-    vec3 sky=mix(vec3(0.045,0.12,0.18),vec3(0.66,0.91,1.08),smoothstep(-0.48,0.42,reflected.y));
-    float highlight=max(0.0,dot(reflected,normalize(vec3(-0.36,0.69,-0.62))));
-    float glint=0.27*pow(highlight,12.0)+0.65*pow(highlight,96.0);
+    vec3 light_dir = toon ? vec3(-0.59, 0.73, -0.35) : vec3(-0.36, 0.69, -0.62);
+    float highlight=max(0.0,dot(reflected,normalize(light_dir)));
     vec2 bend=vec2(-dot(n,pc.right.xyz),dot(n,pc.up.xyz))*(pc.optics.y*min(1.0,thickness))/pc.scale_clip.xy;
+    if (toon) bend *= 0.23;
     ivec2 sample_at=clamp(p+ivec2(round(bend)),ivec2(0),size-1);
     if(opaque_depth(sample_at)<front) sample_at=p;
-    vec3 trans=exp(-vec3(2.00,0.84,0.54)*thickness*pc.optics.z);
-    vec3 deep=vec3(0.017,0.33,0.46)*(0.70+0.30*max(n.y,0.0));
-    vec3 water=imageLoad(background,sample_at).rgb*trans+deep*(1.0-trans);
-    vec3 color=mix(water,sky,fresnel)+glint*vec3(0.79,0.91,1.0)*pc.optics.w;
+    vec3 through = imageLoad(background,sample_at).rgb;
+    vec3 color;
+    if (toon) {
+        color = toon_water(through, n, thickness, on_wall, cosine, highlight);
+    } else {
+        float fresnel=0.0204+0.9796*pow(1.0-cosine,5.0);
+        vec3 sky=mix(vec3(0.045,0.12,0.18),vec3(0.66,0.91,1.08),smoothstep(-0.48,0.42,reflected.y));
+        float glint=0.27*pow(highlight,12.0)+0.65*pow(highlight,96.0);
+        vec3 trans=exp(-vec3(2.00,0.84,0.54)*thickness*pc.optics.z);
+        vec3 deep=vec3(0.017,0.33,0.46)*(0.70+0.30*max(n.y,0.0));
+        vec3 water=through*trans+deep*(1.0-trans);
+        color=mix(water,sky,fresnel)+glint*vec3(0.79,0.91,1.0)*pc.optics.w;
+    }
     vec4 original=imageLoad(background,p);
     float coverage=smoothstep(0.0,max(0.016,pc.scale_clip.y*2.0),thickness);
     imageStore(scene,p,vec4(mix(original.rgb,color,coverage),original.a));

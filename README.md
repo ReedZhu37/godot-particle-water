@@ -12,6 +12,14 @@
 
 [v0.1.0 Windows x64 试玩包](https://github.com/ReedZhu37/godot-particle-water/releases/download/v0.1.0/DamBreak-Windows-x64.zip) · [v0.1.0 实机视频](https://github.com/ReedZhu37/godot-particle-water/releases/download/v0.1.0/liquid-bridge-demo.mp4)
 
+## 动画水面实验
+
+在水面视图按 **G**，或打开「调试 → 视图 → 水面风格」，可在自然和动画着色之间切换。暂停后仍可切换，用同一帧观察薄水片、飞滴和水下方块。动画模式按水层厚度分色，减弱折射，并给自由表面加亮边和成块的高光。
+
+![同一帧左为自然水、右为动画水，上为溃坝浪尖、下为松木入水](docs/toon-water.png)
+
+[查看溃坝与松木入水的同帧慢放](docs/toon-water.gif)。要重新采样，构建并导入项目后，运行 Godot 时传入 `--path . -- --verify-toon --surface-frames=目录`。验证会比较切换前后的粒子、湿区和空区，并在指定目录保存两种水面风格的配对帧。
+
 ## 运行
 
 安装 Godot 4.7.2 .NET 和支持构建 net8.0 的 .NET SDK。用编辑器导入根目录的 `project.godot`，等待着色器导入完成，按 F5。项目使用 Forward+、C# 和 GLSL 计算着色器。

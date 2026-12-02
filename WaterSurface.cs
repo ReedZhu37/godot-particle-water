@@ -13,6 +13,7 @@ internal partial class WaterSurface : CompositorEffect
     private Vector2I _size;
     private bool _failed;
     private float _spacing;
+    internal volatile bool Toon;
     internal WaterSettings Settings { get; set; } = WaterSettings.Defaults;
     public Action<string>? Failed { get; set; }
 
@@ -65,7 +66,7 @@ internal partial class WaterSurface : CompositorEffect
                 basis.X.X,basis.X.Y,basis.X.Z,origin.X, basis.Y.X,basis.Y.Y,basis.Y.Z,origin.Y,
                 basis.Z.X,basis.Z.Y,basis.Z.Z,origin.Z, 2f/(size.X*Mathf.Abs(projection.X.X)),
                 2f/(size.Y*Mathf.Abs(projection.Y.Y)),near,far,
-                tank.X,tank.Y,tank.Z,_spacing, 0,size.X,size.Y,0,
+                tank.X,tank.Y,tank.Z,_spacing, 0,size.X,size.Y,Toon ? 1f : 0f,
                 Settings[WaterSettings.Iso],Settings[WaterSettings.Refraction],
                 Settings[WaterSettings.Absorption],Settings[WaterSettings.Glint] };
             uint gx = (uint)((size.X+7)/8), gy = (uint)((size.Y+7)/8);

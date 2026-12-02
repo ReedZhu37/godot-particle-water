@@ -51,7 +51,7 @@ public partial class DamBreak : Node3D
         _sessionSettings ??= DefaultSettings;
         _solver=new ParticleSolver(SessionSettings);
         var args = OS.GetCmdlineUserArgs();
-        _checking = args.Contains("--verify") || args.Contains("--verify-surface");
+        _checking = args.Contains("--verify") || args.Contains("--verify-surface") || args.Contains("--verify-toon");
         VerificationControlsClock = _checking;
         _view = new TankView(this);
         _view.Water.Settings = SessionSettings;
@@ -88,6 +88,7 @@ public partial class DamBreak : Node3D
         if (_checking)
         {
             try {
+                if (OS.GetCmdlineUserArgs().Contains("--verify-toon")) await SurfaceCheck.CompareStyles(this);
                 if (OS.GetCmdlineUserArgs().Contains("--verify-surface")) await SurfaceCheck.Run(this);
                 if (OS.GetCmdlineUserArgs().Contains("--verify")) await SolverCheck.Run(this);
                 GetTree().Quit();
@@ -116,6 +117,13 @@ public partial class DamBreak : Node3D
         _view.ShowSurface(SurfaceVisible);
         _panel.Display(SurfaceVisible,true);
     }
+    internal void ToggleWaterStyle()
+    {
+        if (!SurfaceVisible) return;
+        _view.Water.Toon = !_view.Water.Toon;
+        _panel.ShowWaterStyle(_view.Water.Toon);
+    }
+
     internal void Toggle()
     {
         if (!_ready) return;
@@ -238,6 +246,7 @@ public partial class DamBreak : Node3D
                 case Key.B: ThrowCube(); break;
                 case Key.T: ResetWater(WaterStart.Basin); break;
                 case Key.C: ResetWater(WaterStart.Drops); break;
+                case Key.G: ToggleWaterStyle(); break;
                 case Key.V: ToggleSurface(); break;
                 case Key.Key1: SelectMaterial(BlockMaterial.Foam); break;
                 case Key.Key2: SelectMaterial(BlockMaterial.Pine); break;
