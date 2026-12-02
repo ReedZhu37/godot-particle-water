@@ -1,0 +1,97 @@
+#[compute]
+#version 450
+layout(local_size_x=64) in;
+struct Particle { vec4 position; vec4 velocity; };
+layout(set=0,binding=0,std430) readonly restrict buffer State { vec4 body_header[3]; Particle particles[]; };
+layout(set=0,binding=1,std430) restrict buffer Neighbors { uint grid[]; }; // cell heads then one link per particle
+struct Kernel { vec4 center_weight; vec4 extent; vec4 row0; vec4 row1; vec4 row2; };
+layout(set=0,binding=2,std430) restrict buffer Shapes { Kernel shapes[]; };
+layout(set=0,binding=3,std430) restrict buffer Sum { uint density[]; };
+layout(set=0,binding=4,r32f) uniform writeonly restrict image3D field;
+layout(push_constant,std430) uniform Params {
+    ivec4 grid_count;   // neighbor grid dimensions and particle count
+    ivec4 volume_pass;  // density lattice dimensions and operation
+    vec4 tank;          // tank dimensions and rest spacing
+} pc;
+const float reach_in_spacings=2.65;
+const float fixed_point=65536.0;
+int flatten(ivec3 p,ivec3 dims) { return p.x+dims.x*(p.y+dims.y*p.z); }
+ivec3 cell(vec3 p) { return clamp(ivec3(floor(p/(pc.tank.w*reach_in_spacings))),ivec3(0),pc.grid_count.xyz-1); }
+int link_offset() { return pc.grid_count.x*pc.grid_count.y*pc.grid_count.z; }
+void insert_particle(uint i) {
+    grid[link_offset()+i]=atomicExchange(grid[flatten(cell(particles[i].position.xyz),pc.grid_count.xyz)],i+1u);
+}
+
+void fit_kernel(uint i) {
+    vec3 p=particles[i].position.xyz;
+    ivec3 c=cell(p);
+    float d=pc.tank.w, weight=1.0;
+    vec3 mean=vec3(0);
+    mat3 moment=mat3(0.0);
+    for(int z=max(c.z-1,0);z<=min(c.z+1,pc.grid_count.z-1);z++)
+    for(int y=max(c.y-1,0);y<=min(c.y+1,pc.grid_count.y-1);y++)
+    for(int x=max(c.x-1,0);x<=min(c.x+1,pc.grid_count.x-1);x++) {
+        uint next=grid[flatten(ivec3(x,y,z),pc.grid_count.xyz)];
+        while(next!=0u) {
+            uint j=next-1u;
+            vec3 v=(particles[j].position.xyz-p)/d;
+            float q2=dot(v,v)/(reach_in_spacings*reach_in_spacings);
+            if(i!=j && q2<1.0) {
+                float w=(1.0-q2)*(1.0-q2);
+                mean+=w*v; moment+=w*outerProduct(v,v); weight+=w;
+            }
+            next=grid[link_offset()+j];
+        }
+    }
+    mean/=weight;
+    // Regularized covariance yields an ellipsoid directly without a per-particle eigensolve.
+    // Dividing by the cube root of its determinant keeps the kernel volume independent of shape.
+    mat3 covariance=moment/weight-outerProduct(mean,mean)+mat3(0.14);
+    mat3 shape=covariance*pow(max(determinant(covariance),1e-8),-1.0/3.0);
+    float connected=smoothstep(0.06,3.0,weight-1.0);
+    float support=d*mix(1.02,2.05,connected);
+    mat3 squared=(mat3(1.0)*(1.0-connected)+shape*connected)*support*support;
+    vec3 center=p+0.46*d*connected*mean;
+    // Do not pull the boundary layer away from a wall covered in water.
+    for(int k=0;k<3;k++)
+        if(p[k]<0.65*d || p[k]>pc.tank[k]-0.65*d) center[k]=p[k];
+    mat3 metric=inverse(squared);
+    float amplitude=1.5666815*d*d*d*inversesqrt(determinant(squared)); // normalized 3D Poly6
+    shapes[i]=Kernel(vec4(center,amplitude),vec4(sqrt(vec3(squared[0][0],squared[1][1],squared[2][2])),0),
+                     vec4(metric[0],0),vec4(metric[1],0),vec4(metric[2],0));
+}
+
+void scatter_kernel(uint i,uint lane) {
+    Kernel k=shapes[i];
+    ivec3 end=pc.volume_pass.xyz-1;
+    vec3 voxel=pc.tank.xyz/vec3(end);
+    ivec3 low=ivec3(ceil((k.center_weight.xyz-k.extent.xyz)/voxel));
+    ivec3 high=ivec3(floor((k.center_weight.xyz+k.extent.xyz)/voxel));
+    ivec3 dims=high-low+1;
+    mat3 metric=mat3(k.row0.xyz,k.row1.xyz,k.row2.xyz);
+    for(int idx=int(lane);idx<dims.x*dims.y*dims.z;idx+=64) {
+        ivec3 v=low+ivec3(idx%dims.x,(idx/dims.x)%dims.y,idx/(dims.x*dims.y));
+        vec3 delta=vec3(v)*voxel-k.center_weight.xyz;
+        float shell=1.0-dot(delta,metric*delta);
+        if(shell<=0.0) continue;
+        float value=k.center_weight.w*shell*shell*shell;
+        // Reflect missing kernel support at the closed tank walls. Boundary nodes receive both images.
+        for(int a=0;a<3;a++) if(v[a]==0 || v[a]==end[a]) value*=2.0;
+        v=end-abs(end-abs(v));
+        atomicAdd(density[flatten(v,pc.volume_pass.xyz)],uint(round(fixed_point*value)));
+    }
+}
+
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    int pass=pc.volume_pass.w;
+    if(pass==2) { scatter_kernel(gl_WorkGroupID.x,gl_LocalInvocationIndex); return; }
+    if(pass==3) {
+        ivec3 n=pc.volume_pass.xyz;
+        if(i>=n.x*n.y*n.z) return;
+        ivec3 v=ivec3(int(i)%n.x,(int(i)/n.x)%n.y,int(i)/(n.x*n.y));
+        imageStore(field,v,vec4(float(density[i])/fixed_point));
+    } else if(i<uint(pc.grid_count.w)) {
+        if(pass==0) insert_particle(i); else fit_kernel(i);
+    }
+}

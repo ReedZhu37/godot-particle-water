@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://ba4ea3umn6i04"
+path="res://.godot/imported/WaterVolume.glsl-2a1bf77da384798c6a3786382cd2c91d.res"
+
+[deps]
+
+source_file="res://Shaders/WaterVolume.glsl"
+dest_files=["res://.godot/imported/WaterVolume.glsl-2a1bf77da384798c6a3786382cd2c91d.res"]
+
+[params]
+

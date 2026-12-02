@@ -1,0 +1,147 @@
+using Godot;
+using System;
+using System.Runtime.InteropServices;
+using RD = Godot.RenderingDevice;
+
+// The camera owns this effect. Its GPU resources are used and released on the render thread.
+internal partial class WaterSurface : CompositorEffect
+{
+    private readonly WaterVolume _volume = new();
+    private RD _rd = null!;
+    private Rid _shader, _pipeline, _sampler, _linear, _background;
+    private Rid _set, _color, _depth;
+    private Vector2I _size;
+    private bool _failed;
+    public Action<string>? Failed { get; set; }
+
+    public WaterSurface()
+    {
+        EffectCallbackType = EffectCallbackTypeEnum.PostTransparent;
+        AccessResolvedColor = true;
+        AccessResolvedDepth = true;
+    }
+
+    public void Initialize(RDShaderSpirV spirv, RDShaderSpirV volumeCode, ParticleSolver solver)
+    {
+        _rd = RenderingServer.GetRenderingDevice();
+        _volume.Initialize(_rd,solver,volumeCode);
+        if (!string.IsNullOrEmpty(spirv.CompileErrorCompute))
+            throw new InvalidOperationException(spirv.CompileErrorCompute);
+        _shader = Checked(_rd.ShaderCreateFromSpirV(spirv, "Screen-space water"));
+        _pipeline = Checked(_rd.ComputePipelineCreate(_shader));
+        using var sampler = new RDSamplerState();
+        _sampler = Checked(_rd.SamplerCreate(sampler));
+        sampler.MinFilter = sampler.MagFilter = RD.SamplerFilter.Linear;
+        sampler.RepeatU = sampler.RepeatV = sampler.RepeatW = RD.SamplerRepeatMode.ClampToEdge;
+        _linear = Checked(_rd.SamplerCreate(sampler));
+    }
+
+    public override void _RenderCallback(int callbackType, RenderData data)
+    {
+        if (!_pipeline.IsValid || _failed || callbackType != (int)EffectCallbackTypeEnum.PostTransparent) return;
+        try
+        {
+            if (data.GetRenderSceneBuffers() is not RenderSceneBuffersRD buffers) return;
+            var size = buffers.GetInternalSize();
+            if (size.X < 1 || size.Y < 1) return;
+            if (size != _size) Resize(size);
+            var color = buffers.GetColorLayer(0, false);
+            var depth = buffers.GetDepthLayer(0, false);
+            _volume.Update();
+            Bind(color, depth);
+            var camera = data.GetRenderSceneData();
+            var transform = camera.GetCamTransform();
+            var projection = camera.GetCamProjection();
+            var tank = ParticleSolver.Tank;
+            var basis = transform.Basis;
+            var origin = transform.Origin;
+            // GetCamProjection already includes Godot's GPU reversed-Z correction.
+            float near = (projection.W.Z-1f)/projection.Z.Z, far = projection.W.Z/projection.Z.Z;
+            // Orthographic camera. Each column is a world-space camera axis.
+            Span<float> constants = stackalloc float[] {
+                basis.X.X,basis.X.Y,basis.X.Z,origin.X, basis.Y.X,basis.Y.Y,basis.Y.Z,origin.Y,
+                basis.Z.X,basis.Z.Y,basis.Z.Z,origin.Z, 2f/(size.X*Mathf.Abs(projection.X.X)),
+                2f/(size.Y*Mathf.Abs(projection.Y.Y)),near,far,
+                tank.X,tank.Y,tank.Z,ParticleSolver.Spacing, 0,size.X,size.Y,0 };
+            uint gx = (uint)((size.X+7)/8), gy = (uint)((size.Y+7)/8);
+            long list = _rd.ComputeListBegin();
+            _rd.ComputeListBindComputePipeline(list,_pipeline);
+            _rd.ComputeListBindUniformSet(list,_set,0);
+            for (int pass=0; pass<2; pass++)
+            {
+                constants[20] = pass;
+                var bytes = MemoryMarshal.AsBytes(constants);
+                _rd.ComputeListSetPushConstant(list,bytes,(uint)bytes.Length);
+                _rd.ComputeListDispatch(list,gx,gy,1);
+                if (pass == 0) _rd.ComputeListAddBarrier(list);
+            }
+            _rd.ComputeListEnd();
+        }
+        catch (Exception error)
+        {
+            _failed = true;
+            Callable.From(() => Failed?.Invoke(error.Message)).CallDeferred();
+        }
+    }
+
+    private static Rid Checked(Rid rid) => rid.IsValid ? rid : throw new InvalidOperationException("水面渲染资源创建失败。");
+
+    private Rid Image(RD.DataFormat format)
+    {
+        using var description = new RDTextureFormat {
+            Width=(uint)_size.X,Height=(uint)_size.Y,Format=format,
+            UsageBits=RD.TextureUsageBits.StorageBit };
+        using var view = new RDTextureView();
+        return Checked(_rd.TextureCreate(description,view));
+    }
+
+    private void Resize(Vector2I size)
+    {
+        ReleaseImages();
+        _size = size;
+        _background = Image(RD.DataFormat.R16G16B16A16Sfloat);
+    }
+
+    private void Bind(Rid color, Rid depth)
+    {
+        if (color==_color && depth==_depth && _set.IsValid && _rd.UniformSetIsValid(_set)) return;
+        ReleaseSet();
+        var uniforms = new Godot.Collections.Array<RDUniform>();
+        void Add(RD.UniformType type, Rid rid, Rid extra = default)
+        {
+            using var uniform = new RDUniform { Binding=uniforms.Count, UniformType=type };
+            uniform.AddId(rid);
+            if (extra.IsValid) uniform.AddId(extra);
+            uniforms.Add(uniform);
+        }
+        Add(RD.UniformType.SamplerWithTexture,_linear,_volume.Field);
+        Add(RD.UniformType.SamplerWithTexture,_sampler,depth);
+        Add(RD.UniformType.Image,color);
+        Add(RD.UniformType.Image,_background);
+        _set = Checked(_rd.UniformSetCreate(uniforms,_shader,0));
+        _color = color;
+        _depth = depth;
+    }
+
+    private void ReleaseSet()
+    {
+        if (_set.IsValid && _rd.UniformSetIsValid(_set)) _rd.FreeRid(_set);
+        _set = default;
+    }
+    private void Free(ref Rid resource)
+    {
+        if (resource.IsValid) _rd.FreeRid(resource);
+        resource = default;
+    }
+    private void ReleaseImages()
+    {
+        ReleaseSet();
+        Free(ref _background);
+    }
+    public void Release()
+    {
+        ReleaseImages();
+        Free(ref _linear); Free(ref _sampler); Free(ref _pipeline); Free(ref _shader);
+        _volume.Release();
+    }
+}

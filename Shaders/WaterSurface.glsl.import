@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://bslfuhrfxxlb7"
+path="res://.godot/imported/WaterSurface.glsl-99a9f12bc708cd126eb35ddd676154a9.res"
+
+[deps]
+
+source_file="res://Shaders/WaterSurface.glsl"
+dest_files=["res://.godot/imported/WaterSurface.glsl-99a9f12bc708cd126eb35ddd676154a9.res"]
+
+[params]
+
