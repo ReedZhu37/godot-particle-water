@@ -18,7 +18,7 @@
 
 ![双滴相碰时形成液桥的实机慢放](docs/liquid-bridge.gif)
 
-[v0.1.0 Windows x64 试玩包](https://github.com/ReedZhu37/godot-particle-water/releases/download/v0.1.0/DamBreak-Windows-x64.zip) · [v0.1.0 实机视频](https://github.com/ReedZhu37/godot-particle-water/releases/download/v0.1.0/liquid-bridge-demo.mp4)
+[v0.2.0 Windows x64 试玩包](https://github.com/ReedZhu37/godot-particle-water/releases/download/v0.2.0/DamBreak-Windows-x64.zip) · [v0.2.0 实机视频](https://github.com/ReedZhu37/godot-particle-water/releases/download/v0.2.0/water-pour-and-blocks.mp4)
 
 ## 运行
 
