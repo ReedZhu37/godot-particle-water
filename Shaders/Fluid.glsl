@@ -671,6 +671,67 @@ void sph_pass(uint i, uint pass) {
     }
 }
 
+// One optional secondary sheet sample per stable source ID. The primary PBF/SPH
+// particles continue to carry all mass and rigid-body impulses.
+struct EntrySample { vec4 position_age; vec4 velocity_level; };
+layout(set=0,binding=17,std430) restrict buffer EntryWater { EntrySample entry[]; };
+
+void advance_entry(uint i, vec3 p, vec3 fluid_v) {
+    uint key=particle_ids[i];
+    EntrySample s=entry[key];
+    float dt=params.kernel.z, d=params.kernel.w;
+    if (s.position_age.w>0.0) {
+        vec3 v=s.velocity_level.xyz;
+        v*=exp(-0.65*dt);
+        v.y-=params.dynamics.x*dt;
+        vec3 q=s.position_age.xyz+v*dt;
+        float age=s.position_age.w+dt;
+        bool returned=v.y<0.0 && q.y<=s.velocity_level.w;
+        if (returned || age>1.5 || any(lessThan(q,vec3(0))) || any(greaterThan(q,params.extent_radius.xyz))) {
+            entry[key].position_age.w=0.0;
+            return;
+        }
+        for (uint id=0u; id<params.operation.y; ++id) {
+            vec3 push=cube_separation(id,q);
+            q+=push;
+            if (dot(push,push)>1e-10) {
+                vec3 n=normalize(push);
+                v-=min(0.0,dot(v,n))*n;
+            }
+        }
+        entry[key]=EntrySample(vec4(q,age),vec4(v,s.velocity_level.w));
+        return;
+    }
+    for (uint id=0u; id<params.operation.y; ++id) {
+        vec4 hydro=blocks[id].hydro;
+        float h=blocks[id].rows[3].w;
+        vec3 arm=p-cube_center(id);
+        if (hydro.y<=0.0 || hydro.z>hydro.y+d || abs(p.y-hydro.y)>2.6*d ||
+            any(greaterThan(abs(arm),vec3(1.74*h+3.5*d)))) continue;
+        vec3 local=transpose(cube_basis(id))*arm;
+        vec3 outside=max(abs(local)-h,vec3(0));
+        if (length(outside)>3.5*d) continue;
+        vec3 solid_v=blocks[id].rows[3].xyz+cross(blocks[id].angular_density.xyz,arm);
+        float impact=-solid_v.y;
+        vec2 outward=arm.xz/max(length(arm.xz),0.001);
+        float emerging=fluid_v.y+dot(fluid_v.xz,outward);
+        // Favor fast, outward-moving surface water on the loaded side.
+        // A stable seed thins weak emissions without flicker between steps.
+        uint hash=key*747796405u+2891336453u;
+        hash=((hash>>((hash>>28u)+4u))^hash)*277803737u;
+        float seed=float((hash>>22u)^hash)/4294967295.0;
+        if (impact<1.3 || emerging<1.3+2.8*seed || length(arm.xz)<0.45*h) continue;
+        // Advect a finer sample of displaced surface water. Closing speed supplies
+        // the lift, while the measured flow and the tilt vary it along the rim.
+        float speed=min(impact,10.0);
+        vec2 lateral=outward*(0.14*speed)+0.36*fluid_v.xz+0.16*solid_v.xz;
+        float loaded=clamp(dot(solid_v.xz,outward)/max(speed,1.0),-0.5,0.5);
+        float launch=clamp((0.35+0.23*loaded)*speed+0.62*max(fluid_v.y,0.0)+0.10*emerging,0.8,5.7);
+        entry[key]=EntrySample(vec4(p,dt),vec4(lateral.x,launch,lateral.y,hydro.y));
+        return;
+    }
+}
+
 void commit_particle(uint i, vec3 p) {
     float dt=params.kernel.z;
     vec3 v=(p-particles[i].position.xyz)/dt;
@@ -683,6 +744,7 @@ void commit_particle(uint i, vec3 p) {
         v+=impulse-contact;
         contacts[slot].xyz=impulse;
     }
+    if (params.operation.y>0u) advance_entry(i,p,v);
     particles[i].velocity=vec4(v*params.dynamics.y,0);
     particles[i].position=vec4(p,1);
 }

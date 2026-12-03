@@ -62,6 +62,8 @@ internal sealed class ParticleSolver
     private const int SortInterval = 12;
     internal Rid ParticleState => _workingState;
     internal Rid ParticleIds => _particleIds;
+    internal bool HasBlocks => _materials.Count > 0;
+    internal Rid EntryWater { get; private set; }
     internal ulong Revision { get; private set; }
 
     public ParticleSolver(WaterSettings settings, float[]? verificationSeed=null, float sampleSpacing=0)
@@ -145,6 +147,7 @@ internal sealed class ParticleSolver
         var transforms = RenderingServer.MultimeshGetBufferRdRid(multiMesh);
         _grab = Buffer(64); // Cursor ray, local hit/depth and selected body index.
         _workingState = Buffer(capacity * 32);
+        EntryWater = Buffer(capacity * 32);
         _particleIds = Buffer(capacity * 4);
         var sortGrid = (_grid + Vector3I.One) / 2;
         _sortCellCount = sortGrid.X * sortGrid.Y * sortGrid.Z;
@@ -181,6 +184,9 @@ internal sealed class ParticleSolver
             uniform.AddId(_resources[i]);
             uniforms.Add(uniform);
         }
+        using var entry = new RDUniform { UniformType = RD.UniformType.StorageBuffer, Binding = 17 };
+        entry.AddId(EntryWater);
+        uniforms.Add(entry);
         _set = Own(_rd.UniformSetCreate(uniforms, _shader, 0));
     }
 
@@ -233,6 +239,7 @@ internal sealed class ParticleSolver
 
     public void Reset(WaterStart start=WaterStart.Dam)
     {
+        _rd.BufferClear(EntryWater, 0, (uint)Grid.Capacity * 32);
         SetCount(Grid.Count);
         _materials.Clear();
         UpdateBodyCount();
@@ -500,6 +507,7 @@ internal sealed class ParticleSolver
     }
     public void RestoreWaterForCheck(float[] water)
     {
+        _rd.BufferClear(EntryWater, 0, (uint)Grid.Capacity * 32);
         SetCount(water.Length/8);
         _rd.BufferUpdate(_state, 0, (uint)water.Length*4, MemoryMarshal.AsBytes(water.AsSpan()));
         Advance(0);

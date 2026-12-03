@@ -42,9 +42,11 @@
 
 ![松木入水第 72、84、96 步的三种显示模式](docs/pine-entry-study.png)
 
-[斜侧面慢放](docs/pine-entry-sheet-side.gif) · [俯视慢放](docs/pine-entry-sheet-top.gif)。左侧为原始水面，右侧为增强稀疏薄片覆盖的实验版。每对画面共用同一份粒子和木块状态。第 72～126 个模拟步逐步采样，按原速的 1/9 播放。
+[松木入水慢放](docs/pine-entry-ejecta-side.gif) · [俯视慢放](docs/pine-entry-ejecta-top.gif)。左侧保留上一版薄片重建，右侧开启碰撞区的二次水粒子。两侧共用完全相同的主粒子轨迹、木块姿态、材质和镜头。慢放取第 72～164 步，每步一帧，按原速的 1/4.5 播放。
 
-使用 `-- --study-water-entry --entry-slowmo --surface-frames=<输出目录>` 可导出两个机位的原版、实验版和斜侧面粒子图。实验参数 `sheet_continuity` 默认为 0，对照片右侧使用 1。程序在第 96 步记录两种设置的 GPU 视口耗时，并检查分离后的水滴之间仍有空气间隙。
+快速下沉的木块附近，向外运动的表层水会产生二次粒子，起飞速度取决于接触位置、水流和木块转动。二次粒子随重力和阻力运动，彼此接近且速度相近时画成水片，拉开后变为水滴。它们进入同一个水面密度场，不反馈到主水体压力或木块。此处借鉴了 [Roy 等人对碰撞区局部上采样的研究](https://profs.etsmtl.ca/epaquette/research/Papers/Roy.2020/)。
+
+参数 `entry_sheet` 默认为 1，设为 0 可关闭二次水粒子的显示。传入 `-- --study-water-entry --entry-slowmo --surface-frames=<输出目录>` 可导出对照帧。程序记录第 108 步在原有天空背景上看到的水像素数（隔一个像素采样），同时核对主模拟快照、GPU 视口耗时与双滴分离。
 
 ### 启动项目
 

@@ -9,12 +9,15 @@ layout(set=0,binding=2,std430) restrict buffer Shapes { Kernel shapes[]; };
 layout(set=0,binding=3,std430) restrict buffer Sum { uint density[]; };
 layout(set=0,binding=4,r32f) uniform writeonly restrict image3D field;
 layout(set=0,binding=5,std430) readonly restrict buffer ParticleIds { uint particle_ids[]; };
+struct EntrySample { vec4 position_age; vec4 velocity_level; };
+layout(set=0,binding=6,std430) readonly restrict buffer EntryWater { EntrySample entry[]; };
+layout(set=0,binding=7,std430) restrict buffer EntryNeighbors { uint splash_grid[]; };
 layout(push_constant,std430) uniform Params {
     ivec4 grid_count;   // neighbor grid dimensions and particle count
     ivec4 volume_pass;  // density lattice dimensions and operation
     vec4 tank;          // tank dimensions and rest spacing
     vec4 fit;           // fit reach in spacings, rim stretch, rim smoothing, sparse sheet coverage
-    vec4 support;       // isolated and connected support radii (in spacings), spray scale
+    vec4 support;       // isolated and connected support radii (in spacings), spray scale, entry sheet strength
 } pc;
 const float fixed_point=65536.0;
 int flatten(ivec3 p,ivec3 dims) { return p.x+dims.x*(p.y+dims.y*p.z); }
@@ -98,8 +101,7 @@ void fit_kernel(uint i) {
                      vec4(metric[0],0),vec4(metric[1],0),vec4(metric[2],0));
 }
 
-void scatter_kernel(uint i,uint lane) {
-    Kernel k=shapes[i];
+void scatter_kernel(Kernel k,uint lane) {
     ivec3 end=pc.volume_pass.xyz-1;
     vec3 voxel=pc.tank.xyz/vec3(end);
     ivec3 low=ivec3(ceil((k.center_weight.xyz-k.extent.xyz)/voxel));
@@ -119,12 +121,67 @@ void scatter_kernel(uint i,uint lane) {
     }
 }
 
+// Sum nearby, co-moving secondary samples. The second neighbor matters:
+// a separated pair must not be drawn as a broad sheet.
+void fit_entry(uint id) {
+    EntrySample s=entry[id];
+    if (s.position_age.w<=0.0) return;
+    ivec3 c=cell(s.position_age.xyz);
+    float weight=0.0, strongest=0.0;
+    float reach=min(pc.fit.x,3.2)*pc.tank.w;
+    for(int z=max(c.z-1,0);z<=min(c.z+1,pc.grid_count.z-1);++z)
+    for(int y=max(c.y-1,0);y<=min(c.y+1,pc.grid_count.y-1);++y)
+    for(int x=max(c.x-1,0);x<=min(c.x+1,pc.grid_count.x-1);++x) {
+        uint next=splash_grid[flatten(ivec3(x,y,z),pc.grid_count.xyz)];
+        while(next!=0u) {
+            uint j=next-1u;
+            if(j!=id) {
+                vec3 offset=entry[j].position_age.xyz-s.position_age.xyz;
+                vec3 dv=entry[j].velocity_level.xyz-s.velocity_level.xyz;
+                float w=max(0.0,1.0-dot(offset,offset)/(reach*reach));
+                w=w*w/(1.0+0.22*dot(dv,dv));
+                weight+=w; strongest=max(strongest,w);
+            }
+            next=splash_grid[link_offset()+j];
+        }
+    }
+    splash_grid[link_offset()+pc.grid_count.w+id]=floatBitsToUint(smoothstep(0.08,1.25,weight-strongest));
+}
+
+void scatter_entry(EntrySample s,uint id,uint lane) {
+    float age=s.position_age.w;
+    float breakup=1.0-uintBitsToFloat(splash_grid[link_offset()+pc.grid_count.w+id]);
+    vec3 velocity=s.velocity_level.xyz;
+    vec3 along=dot(velocity,velocity)>1e-8 ? normalize(velocity) : vec3(0,1,0);
+    vec3 across=vec3(-along.z,0,along.x);
+    across=dot(across,across)>1e-8 ? normalize(across) : vec3(1,0,0);
+    vec3 normal=normalize(cross(along,across));
+    vec3 r=pc.tank.w*mix(vec3(2.8,2.45,0.72),vec3(0.64),breakup);
+    mat3 axes=mat3(along,across,normal);
+    mat3 inverse_axes=mat3(along/r.x,across/r.y,normal/r.z);
+    mat3 metric=inverse_axes*transpose(inverse_axes);
+    mat3 scaled=mat3(axes[0]*r.x,axes[1]*r.y,axes[2]*r.z);
+    mat3 squared=scaled*transpose(scaled);
+    float fade=1.0-smoothstep(1.27,1.5,age);
+    if (velocity.y<0.0) fade*=smoothstep(-0.02,0.12,s.position_age.y-s.velocity_level.w);
+    Kernel k=Kernel(vec4(s.position_age.xyz,pc.support.w*fade*1.4),
+        vec4(sqrt(vec3(squared[0][0],squared[1][1],squared[2][2])),0),
+        vec4(metric[0],0),vec4(metric[1],0),vec4(metric[2],0));
+    scatter_kernel(k,lane);
+}
+
 void main() {
     uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
     uint i=group*64u+gl_LocalInvocationIndex;
     int pass=pc.volume_pass.w;
     if(pass==2) {
-        if(group<uint(pc.grid_count.w)) scatter_kernel(group,gl_LocalInvocationIndex);
+        if(group<uint(pc.grid_count.w)) {
+            scatter_kernel(shapes[group],gl_LocalInvocationIndex);
+            if(pc.support.w>0.0) {
+                EntrySample s=entry[group]; // One workgroup per stable source ID.
+                if(s.position_age.w>0.0) scatter_entry(s,group,gl_LocalInvocationIndex);
+            }
+        }
         return;
     }
     if(pass==3) {
@@ -133,6 +190,13 @@ void main() {
         ivec3 v=ivec3(int(i)%n.x,(int(i)/n.x)%n.y,int(i)/(n.x*n.y));
         imageStore(field,v,vec4(float(density[i])/fixed_point));
     } else if(i<uint(pc.grid_count.w)) {
-        if(pass==0) insert_particle(i); else fit_kernel(i);
+        if(pass==0) {
+            insert_particle(i);
+            if(pc.support.w>0.0 && entry[i].position_age.w>0.0)
+                splash_grid[link_offset()+i]=atomicExchange(splash_grid[flatten(cell(entry[i].position_age.xyz),pc.grid_count.xyz)],i+1u);
+        } else {
+            fit_kernel(i);
+            if(pc.support.w>0.0) fit_entry(i);
+        }
     }
 }

@@ -10,7 +10,7 @@ internal sealed class WaterVolume
     private WaterSettings? _lastSettings;
     private RD _rd=null!;
     private ParticleSolver _solver=null!;
-    private Rid _shader,_pipeline,_neighbors,_shapes,_sum,_field,_set;
+    private Rid _shader,_pipeline,_neighbors,_entryNeighbors,_shapes,_sum,_field,_set;
     private ulong _revision=ulong.MaxValue;
     public Rid Field => _field;
 
@@ -23,6 +23,7 @@ internal sealed class WaterVolume
         _shader=Checked(rd.ShaderCreateFromSpirV(code,"Anisotropic particle density"));
         _pipeline=Checked(rd.ComputePipelineCreate(_shader));
         _neighbors=Checked(rd.StorageBufferCreate((uint)((maxCells.X*maxCells.Y*maxCells.Z+solver.Grid.Capacity)*4)));
+        _entryNeighbors=Checked(rd.StorageBufferCreate((uint)((maxCells.X*maxCells.Y*maxCells.Z+2*solver.Grid.Capacity)*4)));
         _shapes=Checked(rd.StorageBufferCreate((uint)(solver.Grid.Capacity*80)));
         _sum=Checked(rd.StorageBufferCreate((uint)(_lattice.X*_lattice.Y*_lattice.Z*4)));
         using var format=new RDTextureFormat {
@@ -32,7 +33,7 @@ internal sealed class WaterVolume
         using var view=new RDTextureView();
         _field=Checked(rd.TextureCreate(format,view));
         var uniforms=new Godot.Collections.Array<RDUniform>();
-        foreach(var rid in new[]{solver.ParticleState,_neighbors,_shapes,_sum,_field,solver.ParticleIds}) {
+        foreach(var rid in new[]{solver.ParticleState,_neighbors,_shapes,_sum,_field,solver.ParticleIds,solver.EntryWater,_entryNeighbors}) {
             using var u=new RDUniform { Binding=uniforms.Count,UniformType=rid==_field ? RD.UniformType.Image : RD.UniformType.StorageBuffer };
             u.AddId(rid); uniforms.Add(u);
         }
@@ -50,13 +51,16 @@ internal sealed class WaterVolume
         int voxels=_lattice.X*_lattice.Y*_lattice.Z;
         _rd.BufferClear(_sum,0,(uint)(voxels*4));
         _rd.BufferClear(_neighbors,0,(uint)(cells.X*cells.Y*cells.Z*4));
+        float entryStrength=_solver.HasBlocks ? settings[WaterSettings.EntrySheet] : 0f;
+        if (entryStrength>0)
+            _rd.BufferClear(_entryNeighbors,0,(uint)(cells.X*cells.Y*cells.Z*4));
         var tank=ParticleSolver.Tank;
         static int F(float f) => BitConverter.SingleToInt32Bits(f);
         int count=_solver.Count;
         Span<int> pc=stackalloc int[]{cells.X,cells.Y,cells.Z,count,_lattice.X,_lattice.Y,_lattice.Z,0,
             F(tank.X),F(tank.Y),F(tank.Z),F(grid.Spacing),
             F(settings[WaterSettings.FitReach]),F(settings[WaterSettings.RimStretch]),F(settings[WaterSettings.RimSmooth]),F(settings[WaterSettings.SheetContinuity]),
-            F(settings[WaterSettings.DropSupport]),F(settings[WaterSettings.SheetSupport]),F(settings[WaterSettings.SprayScale]),0};
+            F(settings[WaterSettings.DropSupport]),F(settings[WaterSettings.SheetSupport]),F(settings[WaterSettings.SprayScale]),F(entryStrength)};
         long list=_rd.ComputeListBegin();
         _rd.ComputeListBindComputePipeline(list,_pipeline);
         _rd.ComputeListBindUniformSet(list,_set,0);
@@ -75,7 +79,7 @@ internal sealed class WaterVolume
 
     public void Release()
     {
-        foreach(var r in new[]{_set,_field,_sum,_shapes,_neighbors,_pipeline,_shader})
+        foreach(var r in new[]{_set,_field,_sum,_shapes,_entryNeighbors,_neighbors,_pipeline,_shader})
             if(r.IsValid) _rd.FreeRid(r);
     }
 }

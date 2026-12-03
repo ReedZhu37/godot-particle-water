@@ -10,8 +10,8 @@ internal static class PineEntryMovie
         var camera = scene.GetViewport().GetCamera3D();
         var water = (WaterSurface)camera.Compositor.CompositorEffects[0];
         var original = water.Settings;
-        var before = original.With(WaterSettings.SheetContinuity, 0);
-        var after = original.With(WaterSettings.SheetContinuity, 1);
+        var before = original.With(WaterSettings.EntrySheet, 0);
+        var after = original.With(WaterSettings.EntrySheet, 1);
         var initialPose = camera.GlobalTransform;
         float initialSize = camera.Size;
         var target = new Vector3(ParticleSolver.Tank.X * 0.58f, 1.35f, ParticleSolver.Tank.Z * 0.5f);
@@ -21,7 +21,9 @@ internal static class PineEntryMovie
         void SetWater(WaterSettings settings) =>
             RenderingServer.CallOnRenderThread(Callable.From(() => { water.Settings = settings; }));
 
-        async Task Pair(string prefix, Vector3 direction)
+        Image? earlySky = null;
+        int visiblyChanged = 0;
+        async Task Pair(string prefix, Vector3 direction, int step)
         {
             camera.LookAtFromPosition(target + direction * 10f, target);
             camera.ForceUpdateTransform();
@@ -29,19 +31,38 @@ internal static class PineEntryMovie
             using var baseline = await capture(prefix + "-before");
             SetWater(after);
             using var experiment = await capture(prefix + "-after");
+            if (direction != oblique) return;
+            if (step == 72) earlySky = (Image)baseline.Duplicate();
+            if (step < 96 || step > 112) return;
+            // Compare water against the original sky so changes in white strokes
+            // inside the pool cannot pass the silhouette check.
+            int beforeSky = 0, afterSky = 0;
+            int width = baseline.GetWidth(), height = baseline.GetHeight();
+            for (int y = 0; y < height / 2; y += 2)
+            for (int x = width / 6; x < 5 * width / 6; x += 2)
+            {
+                var sky = earlySky!.GetPixel(x, y);
+                if (sky.R >= 0.15f || sky.G >= 0.19f || sky.B >= 0.24f) continue;
+                static bool IsWater(Color c) => c.G > 0.20f && c.G > c.R + 0.08f && c.B > c.R + 0.08f;
+                if (IsWater(baseline.GetPixel(x,y))) beforeSky++;
+                if (IsWater(experiment.GetPixel(x,y))) afterSky++;
+            }
+            if (4 * (afterSky - beforeSky) > 0.006 * width * height) visiblyChanged++;
+            if (step == 108)
+                GD.Print($"PINE_SILHOUETTE step=108 before={beforeSky} after={afterSky} stride=2");
         }
 
         try
         {
             camera.Size = 3.9f;
-            for (int step = 72; step <= 126; step++)
+            for (int step = 72; step <= 164; step++)
             {
                 scene.Advance(step - scene.StepCount);
                 var particles = await scene.ReadParticles();
                 var cube = await scene.ReadCube();
                 string prefix = $"pine-{step:000}";
-                await Pair(prefix + "-side", oblique);
-                await Pair(prefix + "-top", above);
+                await Pair(prefix + "-side", oblique, step);
+                await Pair(prefix + "-top", above, step);
                 camera.LookAtFromPosition(target + oblique * 10f, target);
                 camera.ForceUpdateTransform();
                 scene.ToggleSurface();
@@ -53,9 +74,13 @@ internal static class PineEntryMovie
                     throw new InvalidOperationException($"慢放采样时模拟状态发生变化，第 {step} 步");
                 GD.Print($"PINE_MOVIE step={step} center_y={cube[7]:F3}");
             }
+            if (visiblyChanged < 5)
+                throw new InvalidOperationException($"连续水片的可见轮廓变化过小，仅 {visiblyChanged} 帧超过阈值");
+            GD.Print($"PINE_SILHOUETTE_OK frames={visiblyChanged}/17");
         }
         finally
         {
+            earlySky?.Dispose();
             camera.GlobalTransform = initialPose;
             camera.Size = initialSize;
             SetWater(original);
@@ -73,11 +98,11 @@ internal static class PineEntryMovie
         {
             foreach (var settings in new[] { before, after, after, before })
             {
-                float strength = settings[WaterSettings.SheetContinuity];
+                float strength = settings[WaterSettings.EntrySheet];
                 var samples = new double[24];
                 for (int i = -12; i < samples.Length; i++)
                 {
-                    setWater(settings.With(WaterSettings.SheetContinuity, strength));
+                    setWater(settings.With(WaterSettings.EntrySheet, strength));
                     await scene.ToSignal(scene.GetTree(), SceneTree.SignalName.ProcessFrame);
                     if (i >= 0)
                         samples[i] = RenderingServer.ViewportGetMeasuredRenderTimeGpu(viewport);
