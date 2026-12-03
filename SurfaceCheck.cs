@@ -175,12 +175,12 @@ internal static class SurfaceCheck
         var dir = OS.GetCmdlineUserArgs().FirstOrDefault(s => s.StartsWith("--surface-frames="))?.Split('=', 2)[1];
         if (dir != null) Directory.CreateDirectory(dir);
 
-        async Task<Image> Capture(string name)
+        async Task<Image> Capture(string? name)
         {
             await scene.ToSignal(scene.GetTree(), SceneTree.SignalName.ProcessFrame);
             RenderingServer.ForceDraw(false);
             var image = viewport.GetTexture().GetImage();
-            if (dir != null && image.SavePng(Path.Combine(dir, name + ".png")) != Error.Ok)
+            if (dir != null && name != null && image.SavePng(Path.Combine(dir, name + ".png")) != Error.Ok)
                 throw new IOException(name);
             return image;
         }
@@ -216,6 +216,29 @@ internal static class SurfaceCheck
         if (entryStudy)
         {
             await StudyPineEntry(scene, Capture);
+            if (OS.GetCmdlineUserArgs().Contains("--entry-slowmo"))
+            {
+                var camera = viewport.GetCamera3D();
+                var originalPose = camera.GlobalTransform;
+                float originalSize = camera.Size;
+                var original = DamBreak.SessionSettings;
+                try
+                {
+                    // Frame all three drop pairs closely enough to resolve their air gaps.
+                    var center = new Vector3(2.85f, 2.65f, 0.8f);
+                    camera.LookAtFromPosition(center + originalPose.Basis.Z * 10f, center);
+                    camera.Size = 3.9f;
+                    camera.ForceUpdateTransform();
+                    scene.ApplySettings(original.With(WaterSettings.SheetContinuity, 1));
+                    await CheckDrops(scene, Capture);
+                }
+                finally
+                {
+                    scene.ApplySettings(original);
+                    camera.GlobalTransform = originalPose;
+                    camera.Size = originalSize;
+                }
+            }
             return;
         }
         await Pair("column", true);
@@ -260,6 +283,11 @@ internal static class SurfaceCheck
             RenderingServer.CallOnRenderThread(Callable.From(() => { water.Settings = settings; }));
         try
         {
+            if (OS.GetCmdlineUserArgs().Contains("--entry-slowmo"))
+            {
+                await PineEntryMovie.Capture(scene, capture);
+                return;
+            }
             foreach (int step in new[] { 60, 72, 78, 84, 90, 96, 108, 120, 144, 180 })
             {
                 scene.Advance(step - scene.StepCount);

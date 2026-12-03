@@ -31,6 +31,7 @@ internal sealed class WaterSettings
     public static readonly Parameter DropSupport = Define("drop_support", 1.02f, 0.8f, 1.35f, "孤立水滴重建核半径（粒子间距倍数）");
     public static readonly Parameter SprayScale = Define("spray_scale", 0.74f, 0.65f, 1f, "飞滴脱离水面后的平均显示尺寸比例，1 恢复原尺寸");
     public static readonly Parameter SheetSupport = Define("sheet_support", 2.05f, 1.5f, 2.5f, "连续水片重建核半径（粒子间距倍数）");
+    public static readonly Parameter SheetContinuity = Define("sheet_continuity", 0f, 0f, 1f, "稀疏水片沿片面的光学覆盖强度");
     public static readonly Parameter Iso = Define("iso", 0.42f, 0.2f, 0.65f, "水面等值阈值，越高轮廓越瘦");
     public static readonly Parameter Refraction = Define("refraction", 0.095f, 0f, 0.3f, "水面折射偏移");
     public static readonly Parameter Absorption = Define("absorption", 1f, 0f, 4f, "水体吸收强度");

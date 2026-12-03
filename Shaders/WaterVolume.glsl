@@ -13,7 +13,7 @@ layout(push_constant,std430) uniform Params {
     ivec4 grid_count;   // neighbor grid dimensions and particle count
     ivec4 volume_pass;  // density lattice dimensions and operation
     vec4 tank;          // tank dimensions and rest spacing
-    vec4 fit;           // fit reach in spacings, rim stretch, rim smoothing
+    vec4 fit;           // fit reach in spacings, rim stretch, rim smoothing, sparse sheet coverage
     vec4 support;       // isolated and connected support radii (in spacings), spray scale
 } pc;
 const float fixed_point=65536.0;
@@ -70,6 +70,21 @@ void fit_kernel(uint i) {
     // Fade the normal component of the center shift smoothly next to each wall.
     center=mix(p,center,smoothstep(vec3(0.65*d),vec3(1.5*d),min(p,pc.tank.xyz-p)));
     float amplitude=1.5666815*d*d*d*inversesqrt(determinant(squared)); // normalized 3D Poly6
+    // In a thin patch the cofactor matrix is dominated by the sheet normal.
+    // Extend the optical footprint in the other two directions at its original peak.
+    if(pc.fit.w>0.0 && rim>0.0 && near_weight<5.0) {
+        mat3 scatter=moment/weight-outerProduct(mean,mean);
+        mat3 cof=mat3(cross(scatter[1],scatter[2]),cross(scatter[2],scatter[0]),cross(scatter[0],scatter[1]));
+        float area=cof[0][0]+cof[1][1]+cof[2][2];
+        float trace=scatter[0][0]+scatter[1][1]+scatter[2][2];
+        // Reject line-like and volumetric neighborhoods as well as isolated pairs.
+        float spread=area/max(trace*trace,1e-6);
+        float thickness=determinant(scatter)*trace/max(area*area,1e-6);
+        float sheet=rim*smoothstep(0.08,0.18,spread)*(1.0-smoothstep(0.04,0.23,thickness));
+        sheet*=1.0-smoothstep(2.0,5.0,near_weight);
+        mat3 tangent=mat3(1.0)-cof/max(area,1e-6);
+        squared+=pc.fit.w*sheet*2.5*support*support*tangent;
+    }
     // Shrink only the optical footprint. Keeping its peak avoids a brighter, denser bead.
     // Hash the persistent particle index so the size follows the drop across voxels.
     uint seed=particle_ids[i]*747796405u+2891336453u;

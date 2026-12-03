@@ -55,7 +55,7 @@ internal sealed class WaterVolume
         int count=_solver.Count;
         Span<int> pc=stackalloc int[]{cells.X,cells.Y,cells.Z,count,_lattice.X,_lattice.Y,_lattice.Z,0,
             F(tank.X),F(tank.Y),F(tank.Z),F(grid.Spacing),
-            F(settings[WaterSettings.FitReach]),F(settings[WaterSettings.RimStretch]),F(settings[WaterSettings.RimSmooth]),0,
+            F(settings[WaterSettings.FitReach]),F(settings[WaterSettings.RimStretch]),F(settings[WaterSettings.RimSmooth]),F(settings[WaterSettings.SheetContinuity]),
             F(settings[WaterSettings.DropSupport]),F(settings[WaterSettings.SheetSupport]),F(settings[WaterSettings.SprayScale]),0};
         long list=_rd.ComputeListBegin();
         _rd.ComputeListBindComputePipeline(list,_pipeline);

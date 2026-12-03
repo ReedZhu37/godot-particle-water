@@ -42,6 +42,10 @@
 
 ![松木入水第 72、84、96 步的三种显示模式](docs/pine-entry-study.png)
 
+[斜侧面慢放](docs/pine-entry-sheet-side.gif) · [俯视慢放](docs/pine-entry-sheet-top.gif)。左侧为原始水面，右侧为增强稀疏薄片覆盖的实验版。每对画面共用同一份粒子和木块状态。第 72～126 个模拟步逐步采样，按原速的 1/9 播放。
+
+使用 `-- --study-water-entry --entry-slowmo --surface-frames=<输出目录>` 可导出两个机位的原版、实验版和斜侧面粒子图。实验参数 `sheet_continuity` 默认为 0，对照片右侧使用 1。程序在第 96 步记录两种设置的 GPU 视口耗时，并检查分离后的水滴之间仍有空气间隙。
+
 ### 启动项目
 
 安装 Godot 4.7.2 .NET 和支持构建 net8.0 的 .NET SDK。用编辑器导入根目录的 `project.godot`，等待着色器导入完成，按 F5。项目使用 Forward+、C# 和 GLSL 计算着色器。
