@@ -12,19 +12,25 @@ layout(set = 0, binding = 3, std430) restrict buffer Displacements { vec4 correc
 layout(set = 0, binding = 4, std430) restrict buffer Heads { uint head[]; };
 layout(set = 0, binding = 5, std430) restrict buffer Links { uint link[]; };
 layout(set = 0, binding = 6, std430) writeonly restrict buffer Instances { vec4 rows[]; };
-// Three transform rows and one custom-data row. The same buffer draws the cube.
+// Three transform rows and one custom-data row per cube.
 layout(set = 0, binding = 7, std430) writeonly restrict buffer CubeInstances { vec4 render_rows[]; };
 layout(set = 0, binding = 8, std430) restrict buffer Grab {
     vec4 ray_origin, ray_direction, local_hit_depth;
     uvec4 picked;
+    vec4 stir_origin_radius, stir_direction, stir_acceleration;
 };
 struct InterfaceSample { vec4 raw; vec4 normal_delta; vec4 acceleration; };
 layout(set = 0, binding = 9, std430) restrict buffer Capillarity { InterfaceSample interface_samples[]; };
+struct CollisionBox { vec4 center; vec4 half_size; };
 struct Block {
     vec4 rows[4];              // Three transform rows, then linear velocity and half extent.
     vec4 angular_density;
     vec4 hydro;
-    vec4 contact_properties;   // Friction, restitution, material index.
+    vec4 contact_properties;   // Friction, restitution, material index, signed render slot.
+    vec4 collision_lo;         // Duck's local bounds, then the number of boxes. Zero for cubes.
+    vec4 collision_hi;         // Duck's local bounds, then the number of occupied buoyancy samples.
+    vec4 collision_mass;       // Bounding radius, displaced volume, inverse inertia per unit mass.
+    CollisionBox collision_boxes[8];
 };
 layout(set = 0, binding = 10, std430) restrict buffer Blocks { Block blocks[]; };
 layout(set = 0, binding = 11, std430) restrict buffer Contacts { vec4 contacts[]; };
@@ -37,6 +43,8 @@ const uint LAYERS=40u; // 6.4-unit tank at 0.16 units per buoyancy sample.
 const uint PROBE_BINS=4u*LAYERS;
 struct BlockPartial { uint bins[PROBE_BINS]; vec4 sum; vec4 moment; };
 layout(set = 0, binding = 15, std430) restrict buffer BlockPartials { BlockPartial partials[]; };
+// The textured duck mesh needs only the three transform rows.
+layout(set = 0, binding = 16, std430) writeonly restrict buffer DuckInstances { vec4 duck_rows[]; };
 layout(push_constant, std430) uniform Parameters {
     uvec4 grid_count;    // grid dimensions and number of particles
     vec4 extent_radius;  // tank dimensions and particle collision radius
@@ -86,37 +94,90 @@ vec3 glass_velocity(vec3 p, vec3 v, float dt) {
 
 vec3 forced_velocity(vec3 p, vec3 v, float dt) {
     vec3 acceleration = vec3(0,-params.dynamics.x,0);
+    if (stir_origin_radius.w > 0.0) {
+        vec3 offset = p - stir_origin_radius.xyz;
+        vec3 radial = offset - max(0.0, dot(offset, stir_direction.xyz)) * stir_direction.xyz;
+        float distance_ratio = length(radial) / stir_origin_radius.w;
+        acceleration += stir_acceleration.xyz * (1.0 - smoothstep(0.0, 1.0, distance_ratio));
+    }
     return glass_velocity(p,v+acceleration*dt,dt);
 }
 
 vec3 cube_center(uint id) { return vec3(blocks[id].rows[0].w,blocks[id].rows[1].w,blocks[id].rows[2].w); }
 mat3 cube_basis(uint id) { return transpose(mat3(blocks[id].rows[0].xyz,blocks[id].rows[1].xyz,blocks[id].rows[2].xyz)); }
-vec3 box_extent(mat3 basis,float h) { return (abs(basis[0])+abs(basis[1])+abs(basis[2]))*h; }
+vec3 box_extent(mat3 basis,vec3 half_size) {
+    return abs(basis[0])*half_size.x + abs(basis[1])*half_size.y + abs(basis[2])*half_size.z;
+}
+bool is_duck(uint id) { return blocks[id].collision_lo.w > 0.0; }
+int box_count(uint id) { return max(1,int(blocks[id].collision_lo.w)); }
+vec3 box_center(uint id,int box) { return is_duck(id) ? blocks[id].collision_boxes[box].center.xyz : vec3(0); }
+vec3 box_half(uint id,int box) { return is_duck(id) ? blocks[id].collision_boxes[box].half_size.xyz : vec3(blocks[id].rows[3].w); }
 
-// Pick the rendered rigid mesh in its current local frame. Keep the front face and cursor depth.
-void test_pick(uint id) {
-    float h = blocks[id].rows[3].w;
-    mat3 inverse_basis = transpose(cube_basis(id));
-    vec3 origin = inverse_basis * (ray_origin.xyz - cube_center(id));
-    vec3 direction = inverse_basis * ray_direction.xyz;
+void body_bounds(uint id,mat3 basis,out vec3 lo,out vec3 hi) {
+    if (!is_duck(id)) {
+        float h=blocks[id].rows[3].w;
+        hi=(abs(basis[0])+abs(basis[1])+abs(basis[2]))*h;
+        lo=-hi;
+        return;
+    }
+    lo=vec3(1e8); hi=-lo;
+    for (int box=0;box<box_count(id);++box) {
+        vec3 center=basis*box_center(id,box), extent=box_extent(basis,box_half(id,box));
+        lo=min(lo,center-extent); hi=max(hi,center+extent);
+    }
+}
+
+float body_volume(uint id) {
+    float edge=2.0*blocks[id].rows[3].w;
+    return is_duck(id) ? blocks[id].collision_mass.y : edge*edge*edge;
+}
+
+float inverse_inertia(uint id) {
+    float h=blocks[id].rows[3].w;
+    return is_duck(id) ? blocks[id].collision_mass.z : 1.5/(h*h);
+}
+
+bool duck_contains(uint id,vec3 point,float radius) {
+    for (int box=0;box<box_count(id);++box) {
+        vec3 distance=abs(point-box_center(id,box))-box_half(id,box);
+        vec3 outside=max(distance,vec3(0));
+        if (radius==0.0 ? all(lessThan(distance,vec3(0))) : dot(outside,outside)<radius*radius)
+            return true;
+    }
+    return false;
+}
+
+float ray_box_depth(vec3 origin,vec3 direction,vec3 half_size) {
     float enter = 0.0, leave = 1e8;
     for (int axis=0; axis<3; ++axis) {
+        float h=half_size[axis];
         if (abs(direction[axis]) < 1e-6) {
-            if (abs(origin[axis]) > h) return;
+            if (abs(origin[axis]) > h) return 1e8;
         } else {
             float a = (-h-origin[axis])/direction[axis], b = (h-origin[axis])/direction[axis];
             enter = max(enter, min(a,b));
             leave = min(leave, max(a,b));
         }
     }
-    if (enter > leave || leave <= 0.0) return;
-    float depth = enter > 0.0 ? enter : leave;
+    if (enter > leave || leave <= 0.0) return 1e8;
+    return enter > 0.0 ? enter : leave;
+}
+
+// Test the collision parts in the body's local frame and keep the nearest hit.
+void test_pick(uint id) {
+    mat3 inverse_basis = transpose(cube_basis(id));
+    vec3 origin = inverse_basis * (ray_origin.xyz - cube_center(id));
+    vec3 direction = inverse_basis * ray_direction.xyz;
+    float depth=1e8;
+    for (int box=0;box<box_count(id);++box)
+        depth=min(depth,ray_box_depth(origin-box_center(id,box),direction,box_half(id,box)));
+    if (depth>=1e8) return;
     if (local_hit_depth.w > 0.0 && depth >= local_hit_depth.w) return;
     picked.x = id;
     local_hit_depth = vec4(origin + depth*direction, depth);
 }
 
-void pull_grab(vec3 center, mat3 basis, float h, float density, float dt, inout vec3 v, inout vec3 omega) {
+void pull_grab(vec3 center, mat3 basis, float inv_inertia, float density, float dt, inout vec3 v, inout vec3 omega) {
     if (local_hit_depth.w <= 0.0) return;
     vec3 target = ray_origin.xyz + local_hit_depth.w * ray_direction.xyz;
     target = clamp(target, vec3(0), params.extent_radius.xyz + vec3(0,1.6,0));
@@ -125,7 +186,6 @@ void pull_grab(vec3 center, mat3 basis, float h, float density, float dt, inout 
     float frequency = clamp(12.0 * pow(density, -0.25), 7.0, 16.0);
     vec3 acceleration = frequency*frequency*(target-center-arm) - 2.0*frequency*point_velocity;
     // A point impulse accelerates both the centre and the rotating arm. Invert its effective mass.
-    float inv_inertia = 1.5/(h*h);
     vec3 impulse = dt * (acceleration + inv_inertia*dot(arm,acceleration)*arm) /
                    (1.0 + inv_inertia*dot(arm,arm));
     impulse *= min(1.0, 85.0*dt/max(length(impulse), 1e-6));
@@ -174,7 +234,9 @@ void reduce_flow(uint lane,vec4 sum) {
 void sample_block_water(uint id,uint group,uint lane) {
     uint groups=params.operation.z;
     uint slot=id*groups+group;
-    vec3 c=cube_center(id), extent=box_extent(cube_basis(id),blocks[id].rows[3].w);
+    vec3 lo,hi;
+    body_bounds(id,cube_basis(id),lo,hi);
+    vec3 c=cube_center(id)+(lo+hi)*0.5, extent=(hi-lo)*0.5;
     for (uint k=lane;k<PROBE_BINS;k+=64u) bins[k]=0u;
     barrier();
     vec2 probes[4];
@@ -240,19 +302,23 @@ void wall_impulse(vec3 r,vec3 n,float inv_inertia,vec2 material,inout vec3 v,ino
     v-=friction*t; omega-=inv_inertia*friction*arm;
 }
 
-void collide_tank(mat3 basis,float h,vec2 material,inout vec3 c,inout vec3 v,inout vec3 omega) {
-    vec3 extent=box_extent(basis,h), tank=params.extent_radius.xyz;
-    c=max(c,extent); c.xz=min(c.xz,tank.xz-extent.xz);
+void collide_tank(uint id,mat3 basis,vec3 lo,vec3 hi,vec2 material,inout vec3 c,inout vec3 v,inout vec3 omega) {
+    vec3 tank=params.extent_radius.xyz;
+    c=max(c,-lo); c.xz=min(c.xz,tank.xz-hi.xz);
+    if (all(greaterThan(c+lo,vec3(0.002))) && all(lessThan(c.xz+hi.xz,tank.xz-0.002))) return;
+    float inv_inertia=inverse_inertia(id);
     // Solve normal and friction impulses at touching corners, with an open top.
-    for (int sweep=0;sweep<3;++sweep) for (int i=0;i<8;++i) {
-        vec3 signs=vec3((i&1)==0?-1:1,(i&2)==0?-1:1,(i&4)==0?-1:1);
-        vec3 r=basis*(h*signs), q=c+r;
-        float inv_inertia=1.5/(h*h);
-        if(q.y<0.002) wall_impulse(r,vec3(0,1,0),inv_inertia,material,v,omega);
-        if(q.x<0.002) wall_impulse(r,vec3(1,0,0),inv_inertia,material,v,omega);
-        if(q.x>tank.x-0.002) wall_impulse(r,vec3(-1,0,0),inv_inertia,material,v,omega);
-        if(q.z<0.002) wall_impulse(r,vec3(0,0,1),inv_inertia,material,v,omega);
-        if(q.z>tank.z-0.002) wall_impulse(r,vec3(0,0,-1),inv_inertia,material,v,omega);
+    for (int sweep=0;sweep<3;++sweep) for (int box=0;box<box_count(id);++box) {
+        vec3 center=box_center(id,box), half_size=box_half(id,box);
+        for (int i=0;i<8;++i) {
+            vec3 signs=vec3((i&1)==0?-1:1,(i&2)==0?-1:1,(i&4)==0?-1:1);
+            vec3 r=basis*(center+half_size*signs), q=c+r;
+            if(q.y<0.002) wall_impulse(r,vec3(0,1,0),inv_inertia,material,v,omega);
+            if(q.x<0.002) wall_impulse(r,vec3(1,0,0),inv_inertia,material,v,omega);
+            if(q.x>tank.x-0.002) wall_impulse(r,vec3(-1,0,0),inv_inertia,material,v,omega);
+            if(q.z<0.002) wall_impulse(r,vec3(0,0,1),inv_inertia,material,v,omega);
+            if(q.z>tank.z-0.002) wall_impulse(r,vec3(0,0,-1),inv_inertia,material,v,omega);
+        }
     }
 }
 
@@ -270,44 +336,52 @@ void move_cube(uint id,uint lane) {
     float dt=params.kernel.z,h=blocks[id].rows[3].w, density=blocks[id].angular_density.w;
     vec3 c=cube_center(id), v=blocks[id].rows[3].xyz, omega=blocks[id].angular_density.xyz;
     mat3 basis=cube_basis(id);
-    vec3 extent=box_extent(basis,h);
+    vec3 lo,hi;
+    body_bounds(id,basis,lo,hi);
+    vec3 probe_center=c+(lo+hi)*0.5, extent=(hi-lo)*0.5;
     collect_block_water(id,lane);
     // 4x4x4 equal-volume samples integrate displaced volume and its moment about the centre of mass.
     vec3 sample_index=vec3(lane%4u,(lane/4u)%4u,lane/16u);
-    vec3 arm=basis*((sample_index-1.5)*(0.5*h));
+    bool duck=is_duck(id);
+    vec3 local=duck ? mix(blocks[id].collision_lo.xyz,blocks[id].collision_hi.xyz,(sample_index+0.5)*0.25)
+                    : (sample_index-1.5)*(0.5*h);
+    bool occupied=!duck || duck_contains(id,local,0.0);
+    vec3 arm=basis*local;
     vec3 point=c+arm;
-    vec2 lo=probe_xz(0u,c,extent), hi=probe_xz(3u,c,extent);
-    vec2 uv=clamp((point.xz-lo)/max(hi-lo,vec2(1e-4)),vec2(0),vec2(1));
+    vec2 probe_lo=probe_xz(0u,probe_center,extent), probe_hi=probe_xz(3u,probe_center,extent);
+    vec2 uv=clamp((point.xz-probe_lo)/max(probe_hi-probe_lo,vec2(1e-4)),vec2(0),vec2(1));
     float level=mix(mix(surface[0],surface[1],uv.x),mix(surface[2],surface[3],uv.x),uv.y);
-    float wet=level>0.0 ? clamp(0.5+(level-point.y)/(0.5*extent.y),0.0,1.0) : 0.0;
+    float wet=occupied && level>0.0 ? clamp(0.5+(level-point.y)/(0.5*extent.y),0.0,1.0) : 0.0;
     vec3 flow=water_motion[0].xyz/max(water_motion[0].w,1.0);
     vec3 slip=flow-v-cross(omega,arm);
     vec3 acceleration=wet/density*(vec3(0,params.dynamics.x,0)+(params.block_drag.x+params.block_drag.y*length(slip))*slip);
     reduce_load(lane,vec4(acceleration,wet),vec4(cross(arm,acceleration),level));
     if (lane==0u) {
-        float fraction=forces[0].w/64.0;
-        v+=dt*(vec3(0,-params.dynamics.x,0)+forces[0].xyz/64.0);
-        omega+=dt*(1.5/(h*h))*moments[0].xyz/64.0;
-        if (picked.x == id) pull_grab(c,basis,h,density,dt,v,omega);
+        float samples=duck ? blocks[id].collision_hi.w : 64.0;
+        float inv_inertia=inverse_inertia(id);
+        float fraction=forces[0].w/samples;
+        v+=dt*(vec3(0,-params.dynamics.x,0)+forces[0].xyz/samples);
+        omega+=dt*inv_inertia*moments[0].xyz/samples;
+        if (picked.x == id) pull_grab(c,basis,inv_inertia,density,dt,v,omega);
         omega*=exp(-dt*(0.04+params.block_drag.z*fraction));
         basis=advance_basis(basis,omega,dt);
         c+=dt*v;
-        collide_tank(basis,h,blocks[id].contact_properties.xy,c,v,omega);
+        body_bounds(id,basis,lo,hi);
+        collide_tank(id,basis,lo,hi,blocks[id].contact_properties.xy,c,v,omega);
         mat3 row=transpose(basis);
         blocks[id].rows[0]=vec4(row[0],c.x); blocks[id].rows[1]=vec4(row[1],c.y); blocks[id].rows[2]=vec4(row[2],c.z);
         blocks[id].rows[3].xyz=v; blocks[id].angular_density.xyz=omega;
-        blocks[id].hydro=vec4(fraction,moments[0].w/64.0,c.y-box_extent(basis,h).y,0);
+        blocks[id].hydro=vec4(fraction,moments[0].w/64.0,c.y+lo.y,0);
     }
 }
 
 // A separating-axis test on both boxes' face normals and the nine edge cross products.
-bool test_axis(vec3 axis,vec3 delta,mat3 a,mat3 b,float ha,float hb,inout float depth,inout vec3 normal) {
+bool test_axis(vec3 axis,vec3 delta,mat3 a,mat3 b,vec3 ha,vec3 hb,inout float depth,inout vec3 normal) {
     float squared=dot(axis,axis);
     if(squared<1e-8) return true;
     axis*=inversesqrt(squared);
     float distance=dot(delta,axis);
-    float overlap=ha*dot(abs(transpose(a)*axis),vec3(1))+
-                  hb*dot(abs(transpose(b)*axis),vec3(1))-abs(distance);
+    float overlap=dot(ha,abs(transpose(a)*axis))+dot(hb,abs(transpose(b)*axis))-abs(distance);
     if(overlap < -0.0003) return false;
     if(overlap < depth) {
         depth=overlap;
@@ -316,11 +390,24 @@ bool test_axis(vec3 axis,vec3 delta,mat3 a,mat3 b,float ha,float hb,inout float 
     return true;
 }
 
+bool box_contact(vec3 delta,mat3 a,mat3 b,vec3 ha,vec3 hb,out float depth,out vec3 n) {
+    n=vec3(0,1,0);
+    depth=1e8;
+    for(int k=0;k<3;k++) {
+        int axis=(k+1)%3; // Prefer vertical separation when identical boxes share a centre.
+        if(!test_axis(a[axis],delta,a,b,ha,hb,depth,n) ||
+           !test_axis(b[axis],delta,a,b,ha,hb,depth,n)) return false;
+    }
+    for(int k=0;k<3;k++) for(int l=0;l<3;l++)
+        if(!test_axis(cross(a[k],b[l]),delta,a,b,ha,hb,depth,n)) return false;
+    return true;
+}
+
 // Point on the supporting face, edge or vertex nearest the opposing contact feature.
-vec3 support_point(vec3 c,mat3 basis,float h,vec3 normal,vec3 reference) {
+vec3 support_point(vec3 c,mat3 basis,vec3 h,vec3 normal,vec3 reference) {
     vec3 direction=transpose(basis)*normal;
     vec3 point=clamp(transpose(basis)*(reference-c),vec3(-h),vec3(h));
-    for(int k=0;k<3;k++) if(abs(direction[k])>0.0005) point[k]=sign(direction[k])*h;
+    for(int k=0;k<3;k++) if(abs(direction[k])>0.0005) point[k]=sign(direction[k])*h[k];
     return c+basis*point;
 }
 
@@ -336,51 +423,58 @@ void store_motion(uint id,vec3 c,vec3 v,vec3 omega) {
 }
 
 // Maximum translation along dir before a box meets the floor or a side of the open tank.
-float translation_room(vec3 c,vec3 extent,vec3 dir) {
+float translation_room(vec3 c,vec3 lo,vec3 hi,vec3 dir) {
     float room=1e8;
     for(int k=0;k<3;k++) {
-        if(dir[k]<-1e-6) room=min(room,(extent[k]-c[k])/dir[k]);
-        if(k!=1 && dir[k]>1e-6) room=min(room,(params.extent_radius[k]-extent[k]-c[k])/dir[k]);
+        if(dir[k]<-1e-6) room=min(room,(-lo[k]-c[k])/dir[k]);
+        if(k!=1 && dir[k]>1e-6) room=min(room,(params.extent_radius[k]-hi[k]-c[k])/dir[k]);
     }
     return max(room,0.0);
 }
 
 bool resolve_pair(uint i,uint j) {
-    vec3 ca=cube_center(i),cb=cube_center(j),delta=cb-ca;
-    float ha=blocks[i].rows[3].w,hb=blocks[j].rows[3].w;
-    if(dot(delta,delta)>3.001*(ha+hb)*(ha+hb)) return false;
+    vec3 ca=cube_center(i),cb=cube_center(j);
+    float radius_a=is_duck(i) ? blocks[i].collision_mass.x : 1.733*blocks[i].rows[3].w;
+    float radius_b=is_duck(j) ? blocks[j].collision_mass.x : 1.733*blocks[j].rows[3].w;
+    if(distance(ca,cb)>radius_a+radius_b+0.0003) return false;
     mat3 a=cube_basis(i),b=cube_basis(j);
-    vec3 n=vec3(0,1,0);
-    float depth=1e8;
-    for(int k=0;k<3;k++) {
-        int axis=(k+1)%3; // Prefer vertical separation when identical boxes spawn at the same point.
-        if(!test_axis(a[axis],delta,a,b,ha,hb,depth,n) ||
-           !test_axis(b[axis],delta,a,b,ha,hb,depth,n)) return false;
+    vec3 n, contact_a, contact_b, ha, hb;
+    float depth=-1e8;
+    for (int ai=0;ai<box_count(i);++ai) for (int bi=0;bi<box_count(j);++bi) {
+        vec3 ac=ca+a*box_center(i,ai), bc=cb+b*box_center(j,bi);
+        vec3 ah=box_half(i,ai), bh=box_half(j,bi);
+        float overlap; vec3 normal;
+        if (distance(ac,bc)>length(ah)+length(bh)+0.0003 ||
+            !box_contact(bc-ac,a,b,ah,bh,overlap,normal) || overlap<=depth) continue;
+        depth=overlap; n=normal;
+        contact_a=ac; contact_b=bc; ha=ah; hb=bh;
     }
-    for(int k=0;k<3;k++) for(int l=0;l<3;l++)
-        if(!test_axis(cross(a[k],b[l]),delta,a,b,ha,hb,depth,n)) return false;
+    if (depth==-1e8) return false;
 
-    vec3 ea=box_extent(a,ha), eb=box_extent(b,hb);
-    float room_a=translation_room(ca,ea,-n),room_b=translation_room(cb,eb,n);
+    vec3 lo_a,hi_a,lo_b,hi_b;
+    body_bounds(i,a,lo_a,hi_a); body_bounds(j,b,lo_b,hi_b);
+    float room_a=translation_room(ca,lo_a,hi_a,-n),room_b=translation_room(cb,lo_b,hi_b,n);
     if(room_a+room_b+0.0001<depth) {
-        // Two boxes cannot fit abreast across the shallow tank. Separate along a free axis.
-        depth=1e8;
-        for(int k=0;k<2;k++) {
+        // If a wall blocks the contact normal, use an axis with sufficient translation room.
+        vec3 delta=contact_b-contact_a, ea=box_extent(a,ha), eb=box_extent(b,hb);
+        float alternate_depth=1e8;
+        for(int k=0;k<3;k++) {
             vec3 axis=vec3(0); axis[k]=delta[k]<0.0 ? -1.0 : 1.0;
             float overlap=ea[k]+eb[k]-abs(delta[k]);
-            float ra_limit=translation_room(ca,ea,-axis), rb_limit=translation_room(cb,eb,axis);
-            if(overlap<depth && ra_limit+rb_limit>=overlap) {
-                depth=overlap; n=axis; room_a=ra_limit; room_b=rb_limit;
+            float ra_limit=translation_room(ca,lo_a,hi_a,-axis), rb_limit=translation_room(cb,lo_b,hi_b,axis);
+            if(overlap<alternate_depth && ra_limit+rb_limit>=overlap) {
+                alternate_depth=overlap; n=axis; room_a=ra_limit; room_b=rb_limit;
             }
         }
+        if (alternate_depth<1e8) depth=alternate_depth;
     }
-    vec3 pa=support_point(ca,a,ha,n,(ca+cb)*0.5);
-    vec3 pb=support_point(cb,b,hb,-n,pa);
-    pa=support_point(ca,a,ha,n,pb);
+    vec3 pa=support_point(contact_a,a,ha,n,(contact_a+contact_b)*0.5);
+    vec3 pb=support_point(contact_b,b,hb,-n,pa);
+    pa=support_point(contact_a,a,ha,n,pb);
     vec3 point=(pa+pb)*0.5, ra=point-ca, rb=point-cb;
-    // The common volume factor cancels in the mass and inertia ratios for these equal-size blocks.
-    float ma=1.0/blocks[i].angular_density.w, mb=1.0/blocks[j].angular_density.w;
-    float ia=1.5*ma/(ha*ha), ib=1.5*mb/(hb*hb);
+    float ma=1.0/(blocks[i].angular_density.w*body_volume(i));
+    float mb=1.0/(blocks[j].angular_density.w*body_volume(j));
+    float ia=ma*inverse_inertia(i), ib=mb*inverse_inertia(j);
     vec3 va=blocks[i].rows[3].xyz, vb=blocks[j].rows[3].xyz;
     vec3 wa=blocks[i].angular_density.xyz, wb=blocks[j].angular_density.xyz;
     vec2 mat_a=blocks[i].contact_properties.xy, mat_b=blocks[j].contact_properties.xy;
@@ -403,11 +497,11 @@ bool resolve_pair(uint i,uint j) {
             wa-=ia*cross(ra,friction); wb+=ib*cross(rb,friction);
         }
     }
-    float shift=max(depth-0.0001,0.0);
+    float shift=clamp(depth-0.0001,0.0,room_a+room_b);
     float move_a=clamp(shift*ma/(ma+mb),max(0.0,shift-room_b),min(shift,room_a));
     ca-=n*move_a; cb+=n*(shift-move_a);
-    collide_tank(a,ha,mat_a,ca,va,wa);
-    collide_tank(b,hb,mat_b,cb,vb,wb);
+    collide_tank(i,a,lo_a,hi_a,mat_a,ca,va,wa);
+    collide_tank(j,b,lo_b,hi_b,mat_b,cb,vb,wb);
     store_motion(i,ca,va,wa);
     store_motion(j,cb,vb,wb);
     return true;
@@ -447,10 +541,55 @@ vec3 exit_face(vec3 p,vec3 c,vec3 n,float distance,out bool ok) {
     return q-p;
 }
 
-vec3 cube_separation(uint id,vec3 p) {
+vec3 duck_separation(uint id,vec3 p,vec3 c,float radius) {
+    float reach=blocks[id].collision_mass.x+radius;
+    if (dot(p-c,p-c)>reach*reach) return vec3(0);
+    mat3 basis=cube_basis(id), inverse_basis=transpose(basis);
+    vec3 local=inverse_basis*(p-c);
+    if (any(lessThan(local,blocks[id].collision_lo.xyz-radius)) ||
+        any(greaterThan(local,blocks[id].collision_hi.xyz+radius))) return vec3(0);
+    if (!duck_contains(id,local,radius)) return vec3(0);
+
+    float skin=radius+1e-5, shortest=1e10;
+    vec3 best=vec3(0), lo=vec3(radius), hi=params.extent_radius.xyz-lo;
+    for (int box=0;box<box_count(id);++box) {
+        vec3 center=box_center(id,box), half_size=box_half(id,box);
+        vec3 relative=local-center, offset=relative-clamp(relative,-half_size,half_size);
+        float d2=dot(offset,offset);
+        if (d2<1e-10 || d2>=radius*radius) continue;
+        vec3 shift=offset*(skin*inversesqrt(d2)-1.0), q=p+basis*shift;
+        float length_sq=dot(shift,shift);
+        if (length_sq<shortest && all(greaterThanEqual(q,lo)) && all(lessThanEqual(q,hi)) &&
+            !duck_contains(id,local+shift,radius)) {
+            shortest=length_sq;
+            best=q-p;
+        }
+    }
+    if (shortest<1e10) return best;
+
+    // At a seam or next to glass, choose a plane exit that clears every overlapping part.
+    for (int box=0;box<box_count(id);++box) {
+        vec3 center=box_center(id,box), half_size=box_half(id,box);
+        for (int axis=0;axis<3;++axis) for (int side=-1;side<=1;side+=2) {
+            float gap=half_size[axis]+skin-float(side)*(local[axis]-center[axis]);
+            if (gap<=0.0 || gap*gap>=shortest) continue;
+            bool ok;
+            vec3 shift=exit_face(p,c+basis*center,float(side)*basis[axis],half_size[axis]+skin,ok);
+            float length_sq=dot(shift,shift);
+            if (ok && length_sq<shortest && !duck_contains(id,local+inverse_basis*shift,radius)) {
+                shortest=length_sq;
+                best=shift;
+            }
+        }
+    }
+    return best;
+}
+
+vec3 body_separation(uint id,vec3 p) {
     float h=blocks[id].rows[3].w,radius=params.extent_radius.w;
     if (h==0.0) return vec3(0);
     vec3 c=cube_center(id);
+    if (is_duck(id)) return duck_separation(id,p,c,radius);
     if (any(greaterThan(abs(p-c),vec3(1.733*h+radius)))) return vec3(0);
     mat3 basis=cube_basis(id);
     vec3 local=transpose(basis)*(p-c);
@@ -502,10 +641,10 @@ void react_cube(uint id,uint lane) {
     }
     reduce_load(lane,sum,moment);
     if(lane==0u) {
-        float h=blocks[id].rows[3].w, edge=2.0*h/params.kernel.w;
-        float effective_mass=blocks[id].angular_density.w*edge*edge*edge+forces[0].w;
+        float spacing=params.kernel.w;
+        float effective_mass=blocks[id].angular_density.w*body_volume(id)/(spacing*spacing*spacing)+forces[0].w;
         blocks[id].rows[3].xyz-=forces[0].xyz/effective_mass;
-        blocks[id].angular_density.xyz-=(1.5/(h*h))*moments[0].xyz/effective_mass;
+        blocks[id].angular_density.xyz-=inverse_inertia(id)*moments[0].xyz/effective_mass;
     }
 }
 
@@ -692,7 +831,7 @@ void advance_entry(uint i, vec3 p, vec3 fluid_v) {
             return;
         }
         for (uint id=0u; id<params.operation.y; ++id) {
-            vec3 push=cube_separation(id,q);
+            vec3 push=body_separation(id,q);
             q+=push;
             if (dot(push,push)>1e-10) {
                 vec3 n=normalize(push);
@@ -703,6 +842,7 @@ void advance_entry(uint i, vec3 p, vec3 fluid_v) {
         return;
     }
     for (uint id=0u; id<params.operation.y; ++id) {
+        if (is_duck(id)) continue;
         vec4 hydro=blocks[id].hydro;
         float h=blocks[id].rows[3].w;
         vec3 arm=p-cube_center(id);
@@ -914,8 +1054,15 @@ void main() {
     if (pass == COLLIDE_BLOCKS) { if (i==0u) collide_blocks(); return; }
     if (pass == DRAW_BLOCKS) {
         if (i<body_count) {
-            for (uint r=0; r<3; ++r) render_rows[4*i+r] = blocks[i].rows[r];
-            render_rows[4*i+3] = vec4(blocks[i].rows[3].xyz,blocks[i].contact_properties.z);
+            int slot = int(blocks[i].contact_properties.w);
+            if (slot < 0) {
+                uint base = 3u*uint(-1-slot);
+                for (uint r=0; r<3; ++r) duck_rows[base+r] = blocks[i].rows[r];
+            } else {
+                uint base = 4u*uint(slot);
+                for (uint r=0; r<3; ++r) render_rows[base+r] = blocks[i].rows[r];
+                render_rows[base+3] = vec4(blocks[i].rows[3].xyz,blocks[i].contact_properties.z);
+            }
         }
         return;
     }
@@ -938,7 +1085,7 @@ void main() {
     if (pass==ADVECT) {
         vec3 p=in_tank(particles[i].position.xyz+dt*canonical[i].velocity.xyz);
         for (uint id=0; id<body_count; ++id) {
-            vec3 push=cube_separation(id,p);
+            vec3 push=body_separation(id,p);
             contacts[id*params.grid_count.w+i]=vec4(push,0);
             p+=push;
         }
@@ -956,7 +1103,7 @@ void main() {
         vec3 v = forced_velocity(p, particles[i].velocity.xyz, dt);
         p = in_tank(p + dt*v);
         for (uint id=0; id<body_count; ++id) {
-            vec3 push = cube_separation(id,p);
+            vec3 push = body_separation(id,p);
             contacts[id*params.grid_count.w+i] = vec4(push,0);
             p += push;
         }
@@ -970,7 +1117,7 @@ void main() {
     } else if (pass == APPLY) {
         vec3 p = in_tank(predicted[i].xyz + correction[i].xyz);
         for (uint id=0; id<body_count; ++id) {
-            vec3 push = cube_separation(id,p);
+            vec3 push = body_separation(id,p);
             contacts[id*params.grid_count.w+i].xyz += push;
             p += push;
         }

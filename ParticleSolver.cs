@@ -4,15 +4,16 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using RD = Godot.RenderingDevice;
 
-internal enum WaterStart { Dam, Basin, Drops }
+internal enum WaterStart { Fall, Basin, Drops }
+
+internal readonly record struct WaterStir(Vector3 Origin, Vector3 Direction, Vector3 Acceleration);
 
 internal readonly record struct ParticleGrid(int Level, int SampleCount = 0, float SampleSpacing = 0)
 {
-    public int Columns => 6*(Level+1);
-    public int Layers => 10*(Level+1);
+    public int BasinLayers => 3*(Level+1);
     public int Slices => 20*(Level+1);
     public int BasinColumns => Slices;
-    public int Count => SampleCount>0 ? SampleCount : Columns*Layers*Slices;
+    public int Count => SampleCount>0 ? SampleCount : BasinColumns*BasinLayers*Slices;
     // Room for one full tank at rest density. Compute passes visit only live particles.
     public int Capacity => SampleCount>0 ? SampleCount : BasinColumns*Slices*Slices;
     public float Spacing => SampleSpacing>0 ? SampleSpacing : ParticleSolver.Tank.Z/Slices;
@@ -29,9 +30,11 @@ internal sealed class ParticleSolver
     public const float Dt = 1f / 90f;
     public static readonly Vector3 Tank = Vector3.One*6.4f;
     public const float BlobRadius = 0.56f;
-    public const float GateX = 1.92f;
     public const float CubeHalf = 0.43f;
-    private const int BodyBytes = 7 * 16; // Three transform rows, velocity/size, spin/density, hydro, contact/material.
+    internal const float StirRadius = 0.65f;
+    private const uint StirOffset = 64;
+    private const int BodyHeaderBytes = 7 * 16; // Transform, velocity/size, spin/density, hydro, and contact/material.
+    private const int BodyBytes = BodyHeaderBytes + (3 + 2 * DuckCollision.BoxCount) * 16;
     // One partial per workgroup and block. The shader stores 4 x 40 height bins and two vec4 sums.
     private const int MaxGroupsPerBlock = 128;
     private const int BlockPartialBytes = 4 * 40 * sizeof(uint) + 2 * 16;
@@ -44,7 +47,13 @@ internal sealed class ParticleSolver
         SumBlockContacts, SphProperties, DivergenceError, CompressionError, SphVelocity,
         CopyVelocity, ExternalVelocity, Advect, EosPressure, EosVelocity
     }
+    private enum GridPass { Clear, Scatter, Normalize, Divergence, Pressure, Project, Extend, Gather }
+    private RDShaderSpirV? _apicCode;
+    private Rid _apicPipeline, _apicSet, _apicAffine, _apicNodes;
     private int _wcSubsteps = 1;
+    private uint AffineBytes => (uint)Grid.Capacity * 48;
+    private int ApicNodes => (_grid.X+1) * (_grid.Y+1) * (_grid.Z+1);
+    private uint ApicGridBytes => (uint)ApicNodes * 80;
 
     private readonly Vector3I _grid;
     private readonly List<Rid> _owned = new();
@@ -54,6 +63,7 @@ internal sealed class ParticleSolver
     private readonly byte[][] _constants = new byte[Enum.GetValues<Pass>().Length][];
     private RD _rd = null!;
     private Rid _shader, _pipeline, _set, _state, _bodies, _contacts, _grab, _blockPartials;
+    private bool _stirActive;
     private Rid[] _resources = null!;
     // The public snapshot keeps insertion order. The working state groups nearby particles
     // so neighboring GPU lanes can reuse the same cells during solver and surface passes.
@@ -72,17 +82,44 @@ internal sealed class ParticleSolver
         Grid=new ParticleGrid((int)settings[WaterSettings.Resolution],verificationSeed?.Length/8 ?? 0,sampleSpacing);
         Count=Grid.Count;
         _grid=(Vector3I)(Tank/Support).Ceil();
-        _initial=verificationSeed==null ? MakeInitialState(Grid.Columns,Grid.Layers) : MemoryMarshal.AsBytes(verificationSeed.AsSpan()).ToArray();
-        _stillWater=verificationSeed==null ? MakeInitialState(Grid.BasinColumns,Count/(Grid.BasinColumns*Grid.Slices)) : _initial;
+        _initial=verificationSeed==null ? MakeFallingState()
+            : MemoryMarshal.AsBytes(verificationSeed.AsSpan()).ToArray();
+        _stillWater=verificationSeed==null ? MakeBasinState() : _initial;
     }
 
-    private byte[] MakeInitialState(int columns, int layers)
+    private byte[] MakeFallingState()
+    {
+        // Fill the sphere from a regular lattice to keep exactly the same water volume as the basin.
+        int reach = Mathf.CeilToInt(MathF.Cbrt(3f*Count/(4f*MathF.PI))) + 1;
+        int limit = reach*reach;
+        var sites = new List<(Vector3I Point, int DistanceSquared)>(Count);
+        for (int y=-reach; y<=reach; y++)
+        for (int z=-reach; z<=reach; z++)
+        for (int x=-reach; x<=reach; x++) {
+            int distance = x*x + y*y + z*z;
+            if (distance<=limit) sites.Add((new Vector3I(x,y,z),distance));
+        }
+        sites.Sort((a,b) => a.DistanceSquared.CompareTo(b.DistanceSquared));
+        var center = new Vector3(2.75f,4.22f,3.2f);
+        var data = new float[Count*8];
+        for (int i=0; i<Count; i++) {
+            Vector3 p = center+(Vector3)sites[i].Point*Spacing;
+            int n = i*8;
+            data[n] = p.X;
+            data[n+1] = p.Y;
+            data[n+2] = p.Z;
+            data[n+3] = 1;
+        }
+        return MemoryMarshal.AsBytes(data.AsSpan()).ToArray();
+    }
+
+    private byte[] MakeBasinState()
     {
         var data = new float[Count * 8];
         int n = 0;
-        for (int y = 0; y < layers; y++)
+        for (int y = 0; y < Grid.BasinLayers; y++)
         for (int z = 0; z < Grid.Slices; z++)
-        for (int x = 0; x < columns; x++, n += 8)
+        for (int x = 0; x < Grid.BasinColumns; x++, n += 8)
         {
             data[n] = (x + 0.5f) * Spacing;
             data[n + 1] = (y + 0.5f) * Spacing;
@@ -133,19 +170,20 @@ internal sealed class ParticleSolver
     }
 
     // Every method below runs on the rendering thread of the main RenderingDevice.
-    public void Initialize(RDShaderSpirV spirv, Rid multiMesh, Rid cubeMesh)
+    public void Initialize(RDShaderSpirV spirv, Rid multiMesh, Rid cubeMesh, Rid duckMesh, RDShaderSpirV? apicCode)
     {
         _rd = RenderingServer.GetRenderingDevice() ??
             throw new InvalidOperationException("需要支持计算着色器的 Forward+ 渲染设备。");
         if (!string.IsNullOrEmpty(spirv.CompileErrorCompute))
             throw new InvalidOperationException(spirv.CompileErrorCompute);
+        _apicCode = apicCode;
         _shader = Own(_rd.ShaderCreateFromSpirV(spirv, "Particle fluid"));
         _pipeline = Own(_rd.ComputePipelineCreate(_shader));
         int capacity=Grid.Capacity;
         _state = Own(_rd.StorageBufferCreate((uint)capacity*32));
         Rid Buffer(int bytes) => Own(_rd.StorageBufferCreate((uint)bytes));
         var transforms = RenderingServer.MultimeshGetBufferRdRid(multiMesh);
-        _grab = Buffer(64); // Cursor ray, local hit/depth and selected body index.
+        _grab = Buffer((int)StirOffset + 48); // Block grab data, then the water brush ray and acceleration.
         _workingState = Buffer(capacity * 32);
         EntryWater = Buffer(capacity * 32);
         _particleIds = Buffer(capacity * 4);
@@ -153,16 +191,19 @@ internal sealed class ParticleSolver
         _sortCellCount = sortGrid.X * sortGrid.Y * sortGrid.Z;
         _sortCells = Buffer((_sortCellCount + 1) * 4);
         _resources = new Rid[] { _workingState, Buffer(capacity*16), Buffer(capacity*4), Buffer(capacity*16),
-            Buffer(_grid.X*_grid.Y*_grid.Z*4), Buffer(capacity*4), transforms, default, _grab, Buffer(capacity*48), default, default, _state, _particleIds, _sortCells, default };
-        ResizeBlocks(cubeMesh,TankView.InitialBlockCapacity);
+            Buffer(_grid.X*_grid.Y*_grid.Z*4), Buffer(capacity*4), transforms, default, _grab, Buffer(capacity*48),
+            default, default, _state, _particleIds, _sortCells, default, default };
+        ResizeBlocks(cubeMesh,duckMesh,TankView.InitialBlockCapacity);
         ApplySettings(_settings);
         Reset();
     }
 
-    public void ResizeBlocks(Rid cubeMesh, int capacity)
+    public void ResizeBlocks(Rid cubeMesh, Rid duckMesh, int capacity)
     {
         var renderBuffer = RenderingServer.MultimeshGetBufferRdRid(cubeMesh);
-        if (!renderBuffer.IsValid) throw new InvalidOperationException("无法取得方块实例缓冲区。");
+        var duckBuffer = RenderingServer.MultimeshGetBufferRdRid(duckMesh);
+        if (!renderBuffer.IsValid || !duckBuffer.IsValid)
+            throw new InvalidOperationException("无法取得物体实例缓冲区。");
         var bodies = Own(_rd.StorageBufferCreate(checked((uint)capacity * BodyBytes)));
         var contacts = Own(_rd.StorageBufferCreate(checked((uint)capacity * (uint)Grid.Capacity * 16)));
         var partials = Own(_rd.StorageBufferCreate(checked((uint)capacity * MaxGroupsPerBlock * BlockPartialBytes)));
@@ -177,6 +218,7 @@ internal sealed class ParticleSolver
         _resources[10] = _bodies = bodies;
         _resources[11] = _contacts = contacts;
         _resources[15] = _blockPartials = partials;
+        _resources[16] = duckBuffer;
         var uniforms = new Godot.Collections.Array<RDUniform>();
         for (int i = 0; i < _resources.Length; i++)
         {
@@ -192,6 +234,7 @@ internal sealed class ParticleSolver
 
     public void ApplySettings(WaterSettings settings)
     {
+        if (settings.Method == WaterSolver.Apic && !_apicPipeline.IsValid) InitializeApic();
         _settings=settings;
         float invRest = 1f / RestDensity();
         // Leave room for gravity-driven flow in the acoustic CFL budget.
@@ -237,13 +280,16 @@ internal sealed class ParticleSolver
         return rid;
     }
 
-    public void Reset(WaterStart start=WaterStart.Dam)
+    public void Reset(WaterStart start=WaterStart.Fall)
     {
         _rd.BufferClear(EntryWater, 0, (uint)Grid.Capacity * 32);
         SetCount(Grid.Count);
         _materials.Clear();
         UpdateBodyCount();
         ReleaseGrab();
+        _rd.BufferClear(_grab,StirOffset,48);
+        ResetApic();
+        _stirActive = false;
         var seed = start switch { WaterStart.Basin => _stillWater, WaterStart.Drops => MakeDropState(), _ => _initial };
         _rd.BufferUpdate(_state, 0, (uint)seed.Length, seed);
         Advance(0);
@@ -271,11 +317,13 @@ internal sealed class ParticleSolver
             if(p.DistanceSquaredTo(center)<clearance*clearance) return (Count,"这里已有水，请选择水面上方的空处");
         }
         for(int i=0;i<_materials.Count;i++) {
-            var b=CubeSnapshot(i);
+            var b=ReadBlock(i,0,BodyHeaderBytes);
             var basis=new Basis(b[0],b[1],b[2],b[4],b[5],b[6],b[8],b[9],b[10]);
             var local=basis.Transposed()*(center-new Vector3(b[3],b[7],b[11]));
-            if((local.Abs()-Vector3.One*CubeHalf).Max(Vector3.Zero).LengthSquared()<clearance*clearance)
-                return (Count,"这里已有方块，请选择空处");
+            bool overlaps = b[27] < 0 ? DuckCollision.OverlapsSphere(local,clearance)
+                : (local.Abs()-Vector3.One*CubeHalf).Max(Vector3.Zero).LengthSquared()<clearance*clearance;
+            if(overlaps)
+                return (Count,"这里已有物体，请选择空处");
         }
         int reach=Mathf.CeilToInt(BlobRadius/Spacing);
         int width=2*reach+1;
@@ -300,30 +348,33 @@ internal sealed class ParticleSolver
         return (Count,"");
     }
 
-    public void Throw(Vector2 target, BlockMaterial kind)
+    public void Throw(Vector2 target, BlockMaterial kind, int renderSlot)
     {
-        // One 3D MultiMesh transform plus INSTANCE_CUSTOM (velocity.xyz, half extent).
         float vx = target.X <= Tank.X/2 ? 1.45f : -1.45f;
         var orientation = Basis.FromEuler(new Vector3(-0.14f,0.20f,-0.24f));
         var extents = (orientation.X.Abs()+orientation.Y.Abs()+orientation.Z.Abs()) * CubeHalf;
         float x = Mathf.Clamp(target.X - 0.42f*vx, extents.X, Tank.X-extents.X);
         float z = Mathf.Clamp(target.Y, extents.Z, Tank.Z-extents.Z);
-        SpawnCube(new Vector3(x, Tank.Y+extents.Y+0.04f, z), orientation,
-            new Vector3(vx,-2,0), new Vector3(-0.7f,0.85f,-2), kind);
+        SpawnBody(new Vector3(x, Tank.Y+extents.Y+0.04f, z), orientation,
+            new Vector3(vx,-2,0), new Vector3(-0.7f,0.85f,-2), kind, renderSlot);
     }
 
-    public void PlaceCube(Vector3 center, BlockMaterial kind) =>
-        SpawnCube(center, Basis.Identity, Vector3.Zero, Vector3.Zero, kind);
+    public void PlaceBody(Vector3 center, BlockMaterial kind, int renderSlot) =>
+        SpawnBody(center, Basis.Identity, Vector3.Zero, Vector3.Zero, kind, renderSlot);
 
-    private void SpawnCube(Vector3 center, Basis orientation, Vector3 velocity, Vector3 spin, BlockMaterial kind)
+    private void SpawnBody(Vector3 center, Basis orientation, Vector3 velocity, Vector3 spin, BlockMaterial kind, int renderSlot)
     {
         int index = _materials.Count;
-        float[] body = {
+        Span<float> body = stackalloc float[BodyBytes / sizeof(float)];
+        body.Clear();
+        ReadOnlySpan<float> header = stackalloc float[] {
             orientation.X.X,orientation.Y.X,orientation.Z.X,center.X,
             orientation.X.Y,orientation.Y.Y,orientation.Z.Y,center.Y,
             orientation.X.Z,orientation.Y.Z,orientation.Z.Z,center.Z, velocity.X,velocity.Y,velocity.Z,CubeHalf,
-            spin.X,spin.Y,spin.Z,0, 0,0,0,0, 0,0,(int)kind,0 };
-        _rd.BufferUpdate(_bodies,(uint)(index*BodyBytes),BodyBytes,MemoryMarshal.AsBytes(body.AsSpan()));
+            spin.X,spin.Y,spin.Z,0, 0,0,0,0, 0,0,(int)kind,renderSlot };
+        header.CopyTo(body);
+        if (renderSlot < 0) DuckCollision.Write(body[(BodyHeaderBytes / sizeof(float))..]);
+        _rd.BufferUpdate(_bodies,(uint)(index*BodyBytes),BodyBytes,MemoryMarshal.AsBytes(body));
         _materials.Add(kind);
         UpdateBodyCount();
         UpdateMaterial(index);
@@ -364,8 +415,25 @@ internal sealed class ParticleSolver
         _rd.BufferUpdate(_bodies,offset+96,8,MemoryMarshal.AsBytes(contact));
     }
 
-    public void Advance(int steps)
+    private void UpdateStir(WaterStir stir)
     {
+        bool active = stir.Acceleration != Vector3.Zero;
+        if (active) {
+            Span<float> brush = stackalloc float[] {
+                stir.Origin.X, stir.Origin.Y, stir.Origin.Z, StirRadius,
+                stir.Direction.X, stir.Direction.Y, stir.Direction.Z, 0,
+                stir.Acceleration.X, stir.Acceleration.Y, stir.Acceleration.Z, 0
+            };
+            _rd.BufferUpdate(_grab,StirOffset,48,MemoryMarshal.AsBytes(brush));
+        } else if (_stirActive) {
+            _rd.BufferClear(_grab,StirOffset,48);
+        }
+        _stirActive = active;
+    }
+
+    public void Advance(int steps, WaterStir stir = default)
+    {
+        UpdateStir(stir);
         // Verification and replay can submit more steps than a live frame.
         do
         {
@@ -441,7 +509,7 @@ internal sealed class ParticleSolver
         Dispatch(list, Pass.SeedPrediction);
         Dispatch(list, Pass.ClearGrid);
         Dispatch(list, Pass.BuildGrid);
-        Dispatch(list, Pass.SphProperties);
+        Dispatch(list, _settings.Method == WaterSolver.Apic ? Pass.Density : Pass.SphProperties);
         DispatchCapillarity(list);
         if (_settings.Method == WaterSolver.Dfsph)
         {
@@ -450,10 +518,16 @@ internal sealed class ParticleSolver
             Dispatch(list, Pass.CopyVelocity);
             ProjectSph(list, Pass.CompressionError, iterations);
         }
-        else
+        else if (_settings.Method == WaterSolver.Wcsph)
         {
             Dispatch(list, Pass.EosPressure);
             Dispatch(list, Pass.EosVelocity);
+        }
+        else
+        {
+            Dispatch(list, Pass.ExternalVelocity);
+            Dispatch(list, Pass.CopyVelocity);
+            ProjectGrid(list, iterations * 8);
         }
         Dispatch(list, Pass.Advect);
     }
@@ -474,6 +548,65 @@ internal sealed class ParticleSolver
             Dispatch(list, Pass.SphVelocity);
             Dispatch(list, Pass.CopyVelocity);
         }
+    }
+
+    private void InitializeApic()
+    {
+        if (_apicCode == null) throw new InvalidOperationException("无法载入 APIC 着色器。");
+        if (!string.IsNullOrEmpty(_apicCode.CompileErrorCompute))
+            throw new InvalidOperationException(_apicCode.CompileErrorCompute);
+        var shader = Own(_rd.ShaderCreateFromSpirV(_apicCode, "APIC staggered grid"));
+        var pipeline = Own(_rd.ComputePipelineCreate(shader));
+        _apicNodes = Own(_rd.StorageBufferCreate(ApicGridBytes));
+        _apicAffine = Own(_rd.StorageBufferCreate(AffineBytes));
+        var uniforms = new Godot.Collections.Array<RDUniform>();
+        foreach (var rid in new[] { _workingState, _particleIds, _apicNodes, _apicAffine, _state })
+        {
+            var uniform = new RDUniform { UniformType = RD.UniformType.StorageBuffer, Binding = uniforms.Count };
+            uniform.AddId(rid);
+            uniforms.Add(uniform);
+        }
+        _apicSet = Own(_rd.UniformSetCreate(uniforms, shader, 0));
+        _apicPipeline = pipeline;
+    }
+
+    private void ResetApic()
+    {
+        if (!_apicPipeline.IsValid) return;
+        _rd.BufferClear(_apicAffine, 0, AffineBytes);
+        _rd.BufferClear(_apicNodes, 0, ApicGridBytes);
+    }
+
+    private void ProjectGrid(long list, int iterations)
+    {
+        _rd.ComputeListBindComputePipeline(list, _apicPipeline);
+        _rd.ComputeListBindUniformSet(list, _apicSet, 0);
+        Span<uint> args = stackalloc uint[] {
+            (uint)_grid.X, (uint)_grid.Y, (uint)_grid.Z, (uint)Count,
+            0, 0, BitConverter.SingleToUInt32Bits(Tank.X / _grid.X), 0
+        };
+        DispatchGrid(list, args, GridPass.Clear);
+        DispatchGrid(list, args, GridPass.Scatter);
+        DispatchGrid(list, args, GridPass.Normalize);
+        DispatchGrid(list, args, GridPass.Divergence);
+        for (int iteration = 0; iteration < iterations; iteration++)
+            DispatchGrid(list, args, GridPass.Pressure, (uint)(iteration & 1));
+        DispatchGrid(list, args, GridPass.Project);
+        DispatchGrid(list, args, GridPass.Extend, 1);
+        DispatchGrid(list, args, GridPass.Extend, 0);
+        DispatchGrid(list, args, GridPass.Gather, 1);
+        _rd.ComputeListBindComputePipeline(list, _pipeline);
+        _rd.ComputeListBindUniformSet(list, _set, 0);
+    }
+
+    private void DispatchGrid(long list, Span<uint> args, GridPass pass, uint source = 0)
+    {
+        args[4] = (uint)pass;
+        args[5] = source;
+        _rd.ComputeListSetPushConstant(list, MemoryMarshal.AsBytes(args), 32);
+        int items = pass is GridPass.Scatter or GridPass.Gather ? Count : ApicNodes;
+        _rd.ComputeListDispatch(list, (uint)((items + 63) / 64), 1, 1);
+        _rd.ComputeListAddBarrier(list);
     }
 
     private void Dispatch(long list, Pass pass)
@@ -509,6 +642,7 @@ internal sealed class ParticleSolver
     {
         _rd.BufferClear(EntryWater, 0, (uint)Grid.Capacity * 32);
         SetCount(water.Length/8);
+        ResetApic();
         _rd.BufferUpdate(_state, 0, (uint)water.Length*4, MemoryMarshal.AsBytes(water.AsSpan()));
         Advance(0);
     }

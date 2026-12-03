@@ -1,7 +1,9 @@
 shader_type spatial;
 render_mode unshaded, depth_test_disabled, depth_draw_never, shadows_disabled;
 uniform sampler2D scene_depth : hint_depth_texture, repeat_disable, filter_nearest;
+uniform float comparison_split = 1.0;
 void fragment(){
+    if (SCREEN_UV.x >= comparison_split) discard;
     vec2 edge = min(UV,1.0-UV);
     float border = min(edge.x,edge.y);
     if (border > 0.026 || FRAGCOORD.z + 0.000001 >= texture(scene_depth,SCREEN_UV).r) discard;

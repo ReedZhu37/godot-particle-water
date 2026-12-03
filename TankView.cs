@@ -4,20 +4,26 @@ using System;
 internal sealed class TankView
 {
     public MultiMesh Instances { get; }
-    public MultiMesh CubeInstance { get; private set; }
+    public MultiMesh CubeInstance => _cube.Multimesh;
+    public MultiMesh DuckInstance => _duck.Multimesh;
     internal const int InitialBlockCapacity = 4;
     private readonly MultiMeshInstance3D _cube = new() { Visible = false };
+    private readonly MultiMeshInstance3D _duck = new() { Visible = false, Name = "RubberDucks" };
     private readonly MeshInstance3D _placement = new() { Visible = false, Name = "PlacementPreview",
         CastShadow = GeometryInstance3D.ShadowCastingSetting.Off };
     private readonly SphereMesh _waterPreview = new() { Radius=ParticleSolver.BlobRadius, Height=2*ParticleSolver.BlobRadius };
+    private readonly StandardMaterial3D _placementMaterial = new() {
+        ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+        Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+        AlbedoColor = new Color("9ae8d985")
+    };
     internal Camera3D Camera => _camera;
-    internal bool HasBlock => _cube.Visible;
+    internal bool HasBlock => _cube.Visible || _duck.Visible;
     private readonly ShaderMaterial _surface = new();
     private readonly ShaderMaterial _submergedEdges = new();
     private readonly MultiMeshInstance3D _beads = new();
     private readonly ShaderMaterial _beadMaterial = new();
     public WaterSurface Water { get; } = new();
-    private readonly Node3D _gate = new();
     private readonly Camera3D _camera = new() { Projection = Camera3D.ProjectionType.Orthogonal, Size = 10.8f, Far = 36f };
     private readonly DamBreak _root;
     private float _yaw = 0.48f, _pitch = 0.41f;
@@ -57,16 +63,6 @@ internal sealed class TankView
             float h = i%5 == 0 ? 0.09f : 0.042f;
             Box(root, new(i*0.2f, -0.03f-h/2, size.Z+0.093f), new(0.014f,h,0.008f),tick);
         }
-        root.AddChild(_gate);
-        var gateMaterial = Material("ecab65");
-        var sheet = Material("dfa86a");
-        sheet.Transparency = BaseMaterial3D.TransparencyEnum.Alpha;
-        sheet.AlbedoColor = new Color(0.87f,0.61f,0.35f,0.11f);
-        float gateX = ParticleSolver.GateX;
-        Box(_gate, new(gateX,1.7f,size.Z/2), new(0.018f,3.4f,size.Z),sheet);
-        foreach (float z in new[]{0f,size.Z})
-            Box(_gate,new(gateX,1.7f,z),new(0.024f,3.4f,0.024f),gateMaterial);
-        Box(_gate,new(gateX,3.4f,size.Z/2),new(0.026f,0.026f,size.Z),gateMaterial);
 
         _beadMaterial.Shader = GD.Load<Shader>("res://Shaders/Particles.gdshader");
         var bead = new SphereMesh { Radius = root.Grid.Radius, Height = 2*root.Grid.Radius,
@@ -80,23 +76,37 @@ internal sealed class TankView
         _surface.Shader = GD.Load<Shader>("res://Shaders/Cube.gdshader");
         _submergedEdges.Shader = GD.Load<Shader>("res://Shaders/SubmergedEdges.gdshader");
         var block = new BoxMesh { Size = Vector3.One * edge, Material = _surface };
-        CubeInstance = new MultiMesh { TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
-            UseCustomData = true, Mesh = block, InstanceCount = InitialBlockCapacity, VisibleInstanceCount = 0,
-            CustomAabb = new Aabb(Vector3.Zero, size + Vector3.Up*2).Grow(0.1f) };
-        _cube.Multimesh = CubeInstance;
+        var bounds = new Aabb(Vector3.Zero, size + Vector3.Up*2).Grow(0.1f);
+        _cube.Multimesh = BlockInstances(block, bounds, InitialBlockCapacity, 0, true);
+        _duck.Multimesh = BlockInstances(LoadDuckMesh(), bounds, InitialBlockCapacity, 0, false);
         root.AddChild(_cube);
-        _placement.Mesh = block;
-        _placement.MaterialOverride = new StandardMaterial3D {
-            ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
-            Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
-            AlbedoColor = new Color("9ae8d985")
-        };
+        root.AddChild(_duck);
         root.AddChild(_placement);
         root.AddChild(_camera);
         _camera.Compositor = new Compositor { CompositorEffects = new() { Water } };
         _camera.Current = true;
         Aim();
     }
+
+    private static Mesh LoadDuckMesh()
+    {
+        var asset = GD.Load<PackedScene>("res://Props/RubberDuck/rubber_duck_toy.glb").Instantiate();
+        var mesh = asset.GetNode<MeshInstance3D>("rubber_duck_toy").Mesh;
+        asset.Free();
+        // Use the collision model's low centre of mass so the duck floats upright.
+        var bounds = mesh.GetAabb();
+        float scale = 2 * ParticleSolver.CubeHalf / bounds.Size.Z;
+        using var surface = new SurfaceTool();
+        surface.AppendFrom(mesh, 0, new Transform3D(Basis.Identity.Scaled(Vector3.One * scale),
+            -bounds.GetCenter() * scale - DuckCollision.CenterOfMass));
+        surface.SetMaterial(mesh.SurfaceGetMaterial(0));
+        return surface.Commit();
+    }
+
+    private static MultiMesh BlockInstances(Mesh mesh, Aabb bounds, int capacity, int count, bool customData) =>
+        new() { TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+            UseCustomData = customData, Mesh = mesh, InstanceCount = capacity,
+            VisibleInstanceCount = count, CustomAabb = bounds };
 
     private static StandardMaterial3D Material(string color) =>
         new() { AlbedoColor = new Color(color), Roughness = 0.58f };
@@ -110,60 +120,82 @@ internal sealed class TankView
         _root.AddChild(light);
         light.LookAt(Vector3.Zero);
     }
-    public void Gate(bool closed) => _gate.Visible = closed;
     public void SetParticleColor(int channel, Vector2 range, GradientTexture1D ramp)
     {
         _beadMaterial.SetShaderParameter("field_channel", channel);
         _beadMaterial.SetShaderParameter("field_range", range);
         _beadMaterial.SetShaderParameter("color_ramp", ramp);
     }
-    public void ShowSurface(bool enabled)
+    public void SetComparisonSplit(float split)
     {
-        Water.Enabled = enabled;
-        _beads.Visible = !enabled;
-        _surface.NextPass = enabled ? null : _submergedEdges;
+        _beadMaterial.SetShaderParameter("comparison_split", split);
+        _submergedEdges.SetShaderParameter("comparison_split", split);
+        RenderingServer.CallOnRenderThread(Callable.From(() => Water.Split = split));
+    }
+    public void ShowSurface(bool surface, float? split)
+    {
+        bool particles = split.HasValue || !surface;
+        SetComparisonSplit(split ?? (surface ? 0f : 1f));
+        _beads.Visible = particles;
+        // The directional light's shadow map is shared by both screen regions.
+        _beads.CastShadow = split.HasValue ? GeometryInstance3D.ShadowCastingSetting.Off
+            : GeometryInstance3D.ShadowCastingSetting.On;
+        _surface.NextPass = particles ? _submergedEdges : null;
+        Water.Enabled = split.HasValue || surface;
     }
     public void ClearBlocks()
     {
         CubeInstance.VisibleInstanceCount = 0;
+        DuckInstance.VisibleInstanceCount = 0;
         _cube.Visible = false;
+        _duck.Visible = false;
     }
 
-    public void AppendBlock(ParticleSolver solver)
+    public int AppendBlock(ParticleSolver solver, bool duck = false)
     {
-        int count = CubeInstance.VisibleInstanceCount;
+        int count = CubeInstance.VisibleInstanceCount + DuckInstance.VisibleInstanceCount;
         if (count == CubeInstance.InstanceCount) {
-            var previous = CubeInstance;
+            var previousCubes = CubeInstance;
+            var previousDucks = DuckInstance;
             int capacity = checked(count * 2);
-            CubeInstance = new MultiMesh { TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
-                UseCustomData = true, Mesh = previous.Mesh, InstanceCount = capacity,
-                VisibleInstanceCount = count, CustomAabb = previous.CustomAabb };
-            _cube.Multimesh = CubeInstance;
-            var mesh = CubeInstance.GetRid();
+            _cube.Multimesh = BlockInstances(previousCubes.Mesh, previousCubes.CustomAabb, capacity, previousCubes.VisibleInstanceCount, true);
+            _duck.Multimesh = BlockInstances(previousDucks.Mesh, previousDucks.CustomAabb, capacity, previousDucks.VisibleInstanceCount, false);
+            var cubes = CubeInstance.GetRid();
+            var ducks = DuckInstance.GetRid();
             RenderingServer.CallOnRenderThread(Callable.From(() => {
-                solver.ResizeBlocks(mesh, capacity);
-                GC.KeepAlive(previous);
+                solver.ResizeBlocks(cubes, ducks, capacity);
+                GC.KeepAlive(previousCubes);
+                GC.KeepAlive(previousDucks);
             }));
         }
-        CubeInstance.VisibleInstanceCount = count + 1;
-        _cube.Visible = true;
+        var target = duck ? _duck : _cube;
+        int slot = target.Multimesh.VisibleInstanceCount++;
+        target.Visible = true;
+        // Negative slots select the duck buffer while preserving a zero-based index in each mesh.
+        return duck ? -1-slot : slot;
     }
 
-    public void Preview(Vector3? point,bool water=false)
+    public void Preview(Vector3? point, TankTool tool = TankTool.None)
     {
         _placement.Visible = point.HasValue;
         if (point is Vector3 p) {
-            _placement.Mesh=water ? _waterPreview : CubeInstance.Mesh;
-            _placement.Position=p;
+            _placement.Mesh = tool switch { TankTool.Water => _waterPreview, TankTool.Duck => DuckInstance.Mesh, _ => CubeInstance.Mesh };
+            _placement.MaterialOverride = tool == TankTool.Duck ? null : _placementMaterial;
+            _placement.Transparency = tool == TankTool.Duck ? 0.45f : 0f;
+            _placement.Position = p;
         }
     }
 
     // Intersect the cursor ray with the volume of legal block centres, including the open top.
-    public Vector3? PlacementAt(Vector2 pixel,bool water=false)
+    public Vector3? PlacementAt(Vector2 pixel, TankTool tool)
     {
         Vector3 origin = _camera.ProjectRayOrigin(pixel), direction = _camera.ProjectRayNormal(pixel);
-        Vector3 lo = Vector3.One * (water ? ParticleSolver.BlobRadius+_root.Grid.Radius : ParticleSolver.CubeHalf);
-        Vector3 hi = ParticleSolver.Tank - lo + Vector3.Up * (water ? 0 : 1.6f);
+        bool water = tool == TankTool.Water;
+        var margin = Vector3.One * (water ? ParticleSolver.BlobRadius+_root.Grid.Radius : ParticleSolver.CubeHalf);
+        Vector3 lo = tool == TankTool.Duck ? -DuckCollision.Bounds.Position : margin;
+        Vector3 hi = ParticleSolver.Tank - (tool == TankTool.Duck ? DuckCollision.Bounds.End : margin)
+            + Vector3.Up * (water ? 0 : 1.6f);
+        if (tool == TankTool.Duck) origin += DuckCollision.CenterOfMass;
         float enter = 0, exit = _camera.Far;
         for (int k=0; k<3; k++)
         {

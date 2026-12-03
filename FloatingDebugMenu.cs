@@ -49,8 +49,8 @@ internal partial class FloatingDebugMenu : Control
         Content.AddThemeConstantOverride("separation", 9);
         AddChild(_handle);
         _handle.Size = new Vector2(48, 48);
-        _handle.TooltipText = "调试菜单 · 点按打开，拖动放置";
-        _handle.AccessibilityName = "调试菜单";
+        _handle.TooltipText = "水流控制台 · 点按打开，拖动放置";
+        _handle.AccessibilityName = "水流控制台";
         _handle.FocusMode = FocusModeEnum.All;
         var buttonStyle = new StyleBoxFlat { BgColor = new Color("263038de"), BorderColor = new Color("c5d3dc49"),
             ShadowColor = new Color("00000042"), ShadowSize = 3 };
@@ -137,7 +137,7 @@ internal partial class FloatingDebugMenu : Control
         var inset = Vector2.One * Margin;
         _panel.Position = new Vector2(x,y).Clamp(inset, (Size - p - inset).Max(inset)).Round();
     }
-    private void Toggle()
+    internal void Toggle()
     {
         if (IsOpen) { Close(); return; }
         Opening?.Invoke();

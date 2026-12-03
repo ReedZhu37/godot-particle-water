@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://dkcl3mif04j4s"
+path="res://.godot/imported/Apic.glsl-5f5b3b753a232b4d2ec1b06ebf9cdc5a.res"
+
+[deps]
+
+source_file="res://Shaders/Apic.glsl"
+dest_files=["res://.godot/imported/Apic.glsl-5f5b3b753a232b4d2ec1b06ebf9cdc5a.res"]
+
+[params]
+

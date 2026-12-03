@@ -11,9 +11,9 @@ layout(push_constant,std430) uniform Camera {
     vec4 right,up,back; // camera axes; w components hold eye position
     vec4 scale_clip;   // world units per pixel, near, far
     vec4 tank;         // box dimensions and rest particle spacing
-    vec4 frame;        // pass, width, height, toon style
+    vec4 frame;        // pass, width, height, first surface pixel
     vec4 optics;       // isovalue, refraction, absorption, highlight
-    vec4 strokes;      // strength, simulation seconds, sampled animation curve
+    vec4 strokes;      // strength, simulation seconds, sampled animation curve, toon style
 } pc;
 
 float opaque_depth(ivec2 p) {
@@ -74,7 +74,8 @@ vec3 toon_water(vec3 through, vec3 hit, vec3 n, float thickness, bool on_wall, f
 
 void main() {
     ivec2 p=ivec2(gl_GlobalInvocationID.xy), size=ivec2(pc.frame.yz);
-    if(any(greaterThanEqual(p,size))) return;
+    int split=int(pc.frame.w);
+    if(p.x<split || any(greaterThanEqual(p,size))) return;
     if(pc.frame.x<0.5) { imageStore(background,p,imageLoad(scene,p)); return; }
     float iso=pc.optics.x;
 
@@ -125,14 +126,14 @@ void main() {
         n=dot(gradient,gradient)>1e-10 ? -normalize(gradient) : pc.back.xyz;
     }
     float cosine=clamp(dot(n,pc.back.xyz),0.0,1.0);
-    bool toon = pc.frame.w > 0.5;
+    bool toon = pc.strokes.w > 0.5;
     vec3 reflected=reflect(-pc.back.xyz,n);
     vec3 light_dir = toon ? vec3(-0.59, 0.73, -0.35) : vec3(-0.36, 0.69, -0.62);
     float highlight=max(0.0,dot(reflected,normalize(light_dir)));
     vec2 bend=vec2(-dot(n,pc.right.xyz),dot(n,pc.up.xyz))*(pc.optics.y*min(1.0,thickness))/pc.scale_clip.xy;
     if (toon) bend *= 0.23;
     ivec2 sample_at=clamp(p+ivec2(round(bend)),ivec2(0),size-1);
-    if(opaque_depth(sample_at)<front) sample_at=p;
+    if(sample_at.x<split || opaque_depth(sample_at)<front) sample_at=p;
     vec3 through = imageLoad(background,sample_at).rgb;
     vec3 color;
     if (toon) {

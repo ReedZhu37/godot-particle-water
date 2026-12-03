@@ -18,6 +18,7 @@ internal partial class WaterSurface : CompositorEffect
     private float _spacing;
     internal volatile bool Toon = true;
     internal volatile float SimulationTime;
+    internal float Split { get; set; }
     internal WaterSettings Settings { get; set; } = WaterSettings.Defaults;
     public Action<string>? Failed { get; set; }
 
@@ -63,6 +64,8 @@ internal partial class WaterSurface : CompositorEffect
             if (data.GetRenderSceneBuffers() is not RenderSceneBuffersRD buffers) return;
             var size = buffers.GetInternalSize();
             if (size.X < 1 || size.Y < 1) return;
+            int splitPixel = Mathf.CeilToInt(Split * size.X - 0.5f);
+            if (splitPixel >= size.X) return;
             if (size != _size) Resize(size);
             var color = buffers.GetColorLayer(0, false);
             var depth = buffers.GetDepthLayer(0, false);
@@ -82,10 +85,10 @@ internal partial class WaterSurface : CompositorEffect
                 basis.X.X,basis.X.Y,basis.X.Z,origin.X, basis.Y.X,basis.Y.Y,basis.Y.Z,origin.Y,
                 basis.Z.X,basis.Z.Y,basis.Z.Z,origin.Z, 2f/(size.X*Mathf.Abs(projection.X.X)),
                 2f/(size.Y*Mathf.Abs(projection.Y.Y)),near,far,
-                tank.X,tank.Y,tank.Z,_spacing, 0,size.X,size.Y,Toon ? 1f : 0f,
+                tank.X,tank.Y,tank.Z,_spacing, 0,size.X,size.Y,splitPixel,
                 Settings[WaterSettings.Iso],Settings[WaterSettings.Refraction],
                 Settings[WaterSettings.Absorption],Settings[WaterSettings.Glint],
-                Settings[WaterSettings.SurfaceStrokes],time,_shimmer.SampleBaked(Mathf.PosMod(time / 3.6f, 1f)),0 };
+                Settings[WaterSettings.SurfaceStrokes],time,_shimmer.SampleBaked(Mathf.PosMod(time / 3.6f, 1f)),Toon ? 1f : 0f };
             uint gx = (uint)((size.X+7)/8), gy = (uint)((size.Y+7)/8);
             long list = _rd.ComputeListBegin();
             _rd.ComputeListBindComputePipeline(list,_pipeline);

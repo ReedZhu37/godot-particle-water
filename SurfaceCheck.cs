@@ -46,26 +46,29 @@ internal static class SurfaceCheck
         }
         if (!scene.SurfaceVisible) throw new InvalidOperationException("水面视图未启用");
         var initial=await scene.ReadParticles();
-        using var surface=await Shot("closed-surface");
+        using var surface=await Shot("fall-surface");
         effect.Enabled=false;
-        using var dry=await Shot("closed-dry");
+        using var dry=await Shot("fall-dry");
         effect.Enabled=true;
-        var wetPoint=At(surface,new Vector3(0.92f,1.3f,1.6f));
-        var emptyPoint=At(surface,new Vector3(4.1f,1.7f,1.45f));
+        var wetPoint=At(surface,new Vector3(3.1f,4.2f,2.4f));
+        var emptyPoint=At(surface,new Vector3(3.1f,0.7f,3.0f));
         float wet=Difference(surface,dry,wetPoint), empty=Difference(surface,dry,emptyPoint);
         KeyPress(Key.V);
-        using var beads=await Shot("closed-particles");
+        using var beads=await Shot("fall-particles");
         float modeDelta=Difference(surface,beads,wetPoint);
         if(scene.SurfaceVisible || wet<0.06f || empty>0.01f || modeDelta<0.07f)
             throw new InvalidOperationException($"水面或空区像素验证失败，wet={wet:F4}, empty={empty:F4}, modes={modeDelta:F4}");
         await CheckParticleColors(scene, initial, Shot, At);
         await DebugMenuCheck.CheckDrag(scene);
         await DebugMenuCheck.Click(scene,"DebugHome");
-        await DebugMenuCheck.Click(scene,"DebugView");
+        await DebugMenuCheck.Click(scene,"WaterVisualPage");
         await DebugMenuCheck.Click(scene,"WaterDisplay");
         await DebugMenuCheck.Click(scene,"DebugHome");
         if(!scene.SurfaceVisible || scene.StepCount!=0 || !initial.SequenceEqual(await scene.ReadParticles()))
             throw new InvalidOperationException("视图切换影响了求解器");
+        await CheckComparison(scene, Shot, surface, beads, At(surface,new Vector3(2.1f,4.2f,3.8f)), wetPoint);
+        if(scene.StepCount!=0 || !initial.SequenceEqual(await scene.ReadParticles()))
+            throw new InvalidOperationException("分屏对比影响了求解器");
         await CheckDrops(scene,Shot);
         // One layer of particles, stretched in-plane at a stationary wave rim.
         KeyPress(Key.T);
@@ -95,7 +98,7 @@ internal static class SurfaceCheck
         KeyPress(Key.C);
         var dropletState=await scene.ReadParticles();
         var dropIndices=Enumerable.Range(0,scene.Grid.Count).Where(i=>dropletState[8*i+1]>2).ToArray();
-        if(dropIndices.Length!=514 || scene.Running || scene.Closed)
+        if(dropIndices.Length!=514 || scene.Running)
             throw new InvalidOperationException("双滴场景初态错误");
         Vector3 Center(float[] s) {
             var sum=Vector3.Zero;
@@ -119,9 +122,8 @@ internal static class SurfaceCheck
         if(gapBefore>0.015f || bridge<0.025f)
             throw new InvalidOperationException($"双滴接近后的液桥未显示，前={gapBefore:F3}，后={bridge:F3}");
         GD.Print($"MERGE_OK points={dropIndices.Length} gap_before={gapBefore:F3} neck_at_step30={bridge:F3}");
-        scene.ResetTank();
-        scene.Toggle();
-        await Movie("dam",150);
+        scene.ResetWater(WaterStart.Fall);
+        await Movie("fall",150);
         KeyPress(Key.T);
         scene.SelectMaterial(BlockMaterial.Pine);
         scene.ThrowCube();
@@ -165,7 +167,7 @@ internal static class SurfaceCheck
         if(resized.GetSize()==steel.GetSize() || rotated<0.035f)
             throw new InvalidOperationException($"窗口缩放或旋转后的水面无效，size={resized.GetSize()}, delta={rotated:F4}");
         window.Size=original;
-        scene.ResetTank();
+        scene.ResetWater(WaterStart.Fall, false);
         GD.Print($"SURFACE_OK wet={wet:F3} dry={empty:F3} toggle={modeDelta:F3} airborne={airDelta:F3} underwater={underwater:F3} resized={rotated:F3}");
     }
 
@@ -200,12 +202,14 @@ internal static class SurfaceCheck
             SwitchStyle();
             if (before == null) return;
             using var restored = await Capture(name + "-restored");
-            var wet = viewport.GetCamera3D().UnprojectPosition(new Vector3(0.9f, 1.2f, 1.5f));
-            var air = viewport.GetCamera3D().UnprojectPosition(new Vector3(4.0f, 2.6f, 1.4f));
+            // Average across the upper face so a dark gap between animated strokes cannot dominate the check.
+            var wet = viewport.GetCamera3D().UnprojectPosition(new Vector3(2.75f, 5.45f, 3.2f));
+            var air = viewport.GetCamera3D().UnprojectPosition(new Vector3(3.1f, 0.7f, 3.0f));
             Vector2 scale = (Vector2)natural.GetSize() / viewport.GetVisibleRect().Size;
-            float waterDelta = Difference(natural, toon, (Vector2I)(wet * scale));
+            int wetRadius = Mathf.Max(4, natural.GetHeight() / 22);
+            float waterDelta = Difference(natural, toon, (Vector2I)(wet * scale), wetRadius);
             float airDelta = Difference(natural, toon, (Vector2I)(air * scale));
-            if (waterDelta < 0.06f || airDelta > 0.01f || Difference(toon, restored, (Vector2I)(wet * scale)) > 0.01f
+            if (waterDelta < 0.06f || airDelta > 0.01f || Difference(toon, restored, (Vector2I)(wet * scale), wetRadius) > 0.01f
                 || !before.SequenceEqual(await scene.ReadParticles()))
                 throw new InvalidOperationException($"动画水面切换异常 wet={waterDelta:F3} air={airDelta:F3}");
             GD.Print($"TOON_SWITCH_OK wet={waterDelta:F3} air={airDelta:F3} particles={before.Length / 8}");
@@ -241,12 +245,12 @@ internal static class SurfaceCheck
             }
             return;
         }
-        await Pair("column", true);
+        await Pair("fall", true);
         scene.Toggle();
         for (int step = 96; step <= 156; step += 3)
         {
             scene.Advance(step == 96 ? 96 : 3);
-            await Pair($"dam-{step:000}");
+            await Pair($"fall-{step:000}");
         }
         scene.ResetWater(WaterStart.Basin);
         scene.SelectMaterial(BlockMaterial.Pine);
@@ -267,8 +271,52 @@ internal static class SurfaceCheck
                 using var after = await Capture("block-072-after-strokes");
             }
         }
-        scene.ResetTank();
-        GD.Print("TOON_OK paired dam and pine impact");
+        scene.ResetWater(WaterStart.Fall, false);
+        GD.Print("TOON_OK paired fall and pine impact");
+    }
+
+    private static async Task CheckComparison(DamBreak scene, Func<string?,Task<Image>> shot,
+        Image surface, Image particles, Vector2I left, Vector2I right)
+    {
+        var viewport = scene.GetViewport();
+        var divider = (Control)scene.FindChild("WaterComparisonDivider", true, false);
+        void KeyPress(Key key)
+        {
+            using var ev = new InputEventKey { Keycode = key, Pressed = true };
+            viewport.PushInput(ev, true);
+        }
+        void Drag(float fraction)
+        {
+            Vector2 from = divider.GetGlobalRect().GetCenter();
+            Vector2 to = new(viewport.GetVisibleRect().Size.X * fraction, from.Y);
+            using var press = new InputEventMouseButton { Position = from, ButtonIndex = MouseButton.Left,
+                Pressed = true, ButtonMask = MouseButtonMask.Left };
+            using var move = new InputEventMouseMotion { Position = to, Relative = to-from, ButtonMask = MouseButtonMask.Left };
+            using var release = new InputEventMouseButton { Position = to, ButtonIndex = MouseButton.Left };
+            viewport.PushInput(press, true);
+            viewport.PushInput(move, true);
+            viewport.PushInput(release, true);
+            if (Mathf.Abs(divider.GetGlobalRect().GetCenter().X-to.X)>1)
+                throw new InvalidOperationException("分割线未跟随拖动");
+        }
+
+        KeyPress(Key.Home);
+        await DebugMenuCheck.Click(scene,"WaterVisualPage");
+        await DebugMenuCheck.Click(scene,"WaterComparison");
+        if (!divider.IsVisibleInTree()) throw new InvalidOperationException("Home 菜单未开启分屏");
+        Drag((left.X + right.X) / (2f * surface.GetWidth()));
+        using var split = await shot("water-comparison");
+        float leftMatch = Difference(split,particles,left), rightMatch = Difference(split,surface,right);
+        if (leftMatch>0.025f || rightMatch>0.025f || Difference(split,surface,left)<0.05f || Difference(split,particles,right)<0.05f)
+            throw new InvalidOperationException($"分屏渲染不匹配，left={leftMatch:F3}, right={rightMatch:F3}");
+        Drag(0.65f);
+        using var moved = await shot("water-comparison-moved");
+        if (Difference(moved,particles,right)>0.025f) throw new InvalidOperationException("着色区域未跟随分割线");
+        KeyPress(Key.Escape);
+        using var restored = await shot(null);
+        if (divider.IsVisibleInTree() || Difference(restored,surface,right)>0.025f)
+            throw new InvalidOperationException("退出分屏后未恢复水面视图");
+        GD.Print($"WATER_COMPARISON_OK left={leftMatch:F3} right={rightMatch:F3}");
     }
 
     private static async Task StudyPineEntry(DamBreak scene, Func<string, Task<Image>> capture)
@@ -311,7 +359,7 @@ internal static class SurfaceCheck
         {
             SetAppearance(full);
             if (!scene.SurfaceVisible) scene.ToggleSurface();
-            scene.ResetTank();
+            scene.ResetWater(WaterStart.Fall, false);
         }
     }
 
@@ -372,7 +420,7 @@ internal static class SurfaceCheck
            after.Center[1]>0.01f || after.Center[2]>0.01f || after.End.Min()<0.018f)
             throw new InvalidOperationException("水桥、独立飞滴或断开后的空气间隙未正确显示");
         await CheckSpray(scene,shot,dry);
-        scene.ResetTank();
+        scene.ResetWater(WaterStart.Fall, false);
         GD.Print("DROPS_OK attraction/beyond_range/neck_formation/neck_rupture/isolated_drops");
     }
 
@@ -426,8 +474,8 @@ internal static class SurfaceCheck
     {
         var picker = (OptionButton)scene.FindChild("ParticleColorPicker", true, false);
         var probe = (float[])initial.Clone();
-        var lone = new Vector3(3f, 2.2f, 1f);
-        var cluster = new Vector3(4.5f, 2.2f, 1f);
+        var lone = new Vector3(2.6f, 2.2f, 5.65f);
+        var cluster = new Vector3(4.4f, 2.2f, 5.65f);
         // One fast falling bead and a dense group with zero velocity, suspended in empty space.
         for (int i = 0; i < 16; i++) {
             Vector3 p = i == 0 ? lone : cluster + Vector3.Right * (i * 0.001f);
@@ -452,7 +500,7 @@ internal static class SurfaceCheck
             throw new InvalidOperationException($"粒子着色或暂停状态异常，speed={speed}, vertical={vertical}, density={density}");
         picker.Select(0);
         picker.EmitSignal(OptionButton.SignalName.ItemSelected, 0);
-        scene.ResetTank();
+        scene.ResetWater(WaterStart.Fall, false);
         GD.Print("PARTICLE_COLOR_OK speed/vertical_velocity/relative_density/paused");
     }
 

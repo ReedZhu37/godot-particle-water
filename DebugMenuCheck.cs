@@ -49,7 +49,7 @@ internal static class DebugMenuCheck
         await Click(scene,"DebugHome");
         if (!panel.Visible || !viewport.GetVisibleRect().Encloses(panel.GetGlobalRect()))
             throw new InvalidOperationException("边缘菜单越界");
-        await Click(scene,"DebugView");
+        await Click(scene,"WaterVisualPage");
         Pointer(scene,tank,true);
         Pointer(scene,tank,false);
         if (panel.Visible || (await scene.ReadCube())[15] != 0)

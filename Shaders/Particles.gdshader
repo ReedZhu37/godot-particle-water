@@ -3,6 +3,7 @@ shader_type spatial;
 uniform int field_channel = -1;
 uniform vec2 field_range = vec2(0.0, 6.0);
 uniform sampler2D color_ramp : source_color, filter_linear, repeat_disable;
+uniform float comparison_split = 1.0;
 varying flat float field_value;
 varying float elevation;
 void vertex() {
@@ -10,6 +11,7 @@ void vertex() {
     field_value = INSTANCE_CUSTOM[clamp(field_channel, 0, 2)];
 }
 void fragment() {
+    if (comparison_split < 1.0 && SCREEN_UV.x >= comparison_split) discard;
     if (field_channel >= 0) {
         float t = clamp((field_value - field_range.x) / (field_range.y - field_range.x), 0.0, 1.0);
         vec3 color = texture(color_ramp, vec2(t, 0.5)).rgb;
