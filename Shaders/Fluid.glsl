@@ -28,6 +28,8 @@ struct Block {
 };
 layout(set = 0, binding = 10, std430) restrict buffer Blocks { Block blocks[]; };
 layout(set = 0, binding = 11, std430) restrict buffer Contacts { vec4 contacts[]; };
+// Alternate solvers borrow the velocity field as scratch between sort and draw.
+// DRAW restores the full insertion-order snapshot before any consumer can read it.
 layout(set = 0, binding = 12, std430) restrict buffer InsertionOrder { Particle canonical[]; };
 layout(set = 0, binding = 13, std430) restrict buffer ParticleIds { uint particle_ids[]; };
 layout(set = 0, binding = 14, std430) restrict buffer SortCells { uint next_slot; uint cell_slots[]; };
@@ -42,7 +44,7 @@ layout(push_constant, std430) uniform Parameters {
     uvec4 operation;     // pass, live blocks, workgroups per block, reserved
     vec4 flow;           // XSPH blend, cohesion acceleration, glass adhesion, glass drag
     vec4 dynamics;       // gravity, per-step velocity retention, artificial pressure, relaxation
-    vec4 block_drag;     // linear, quadratic and angular water resistance
+    vec4 block_drag;     // linear, quadratic and angular water resistance, WCSPH sound speed squared
     vec4 capillary;      // sigma/rho, liquid angle, solid extension angle, Wendland support radius
 } params;
 
@@ -53,6 +55,9 @@ const uint PICK_CUBE = 12u;
 const uint COLLIDE_BLOCKS = 16u, DRAW_BLOCKS = 17u;
 const uint COUNT_CELLS = 18u, ALLOCATE_CELLS = 19u, GATHER_PARTICLES = 20u;
 const uint SAMPLE_BLOCK_WATER = 21u, SUM_BLOCK_CONTACTS = 22u;
+const uint SPH_PROPERTIES = 23u, DIVERGENCE_ERROR = 24u, COMPRESSION_ERROR = 25u,
+           SPH_VELOCITY = 26u, COPY_VELOCITY = 27u, EXTERNAL_VELOCITY = 28u,
+           ADVECT = 29u, EOS_PRESSURE = 30u, EOS_VELOCITY = 31u;
 const uint EMPTY = 0xffffffffu;
 const uint PREDICT = 0u, CLEAR_GRID = 1u, BUILD_GRID = 2u, DENSITY = 3u,
            DELTA = 4u, APPLY = 5u, COMMIT = 6u, DRAW = 7u, MOVE_CUBE = 8u, REACT_CUBE = 9u;
@@ -77,6 +82,11 @@ vec3 glass_velocity(vec3 p, vec3 v, float dt) {
     vec3 tangential=vec3(wall.y+wall.z,wall.x+wall.z,wall.x+wall.y);
     float adhesion=params.capillary.x>0.0 ? 0.0 : params.flow.z;
     return v*exp(-params.flow.w*dt*tangential) + adhesion*dt*(hi-lo);
+}
+
+vec3 forced_velocity(vec3 p, vec3 v, float dt) {
+    vec3 acceleration = vec3(0,-params.dynamics.x,0);
+    return glass_velocity(p,v+acceleration*dt,dt);
 }
 
 vec3 cube_center(uint id) { return vec3(blocks[id].rows[0].w,blocks[id].rows[1].w,blocks[id].rows[2].w); }
@@ -511,6 +521,18 @@ void wall_support(float distance_to_wall, vec3 inward, inout float fraction, ino
     gradient -= inward * ((315.0/256.0) * b*b*b*b / params.kernel.x);
 }
 
+void tank_support(vec3 p, out float fraction, out vec3 gradient) {
+    fraction=0.0;
+    gradient=vec3(0.0);
+    vec3 far_wall=params.extent_radius.xyz-p;
+    wall_support(p.x, vec3(1,0,0), fraction, gradient);
+    wall_support(p.y, vec3(0,1,0), fraction, gradient);
+    wall_support(p.z, vec3(0,0,1), fraction, gradient);
+    wall_support(far_wall.x, vec3(-1,0,0), fraction, gradient);
+    wall_support(far_wall.y, vec3(0,-1,0), fraction, gradient);
+    wall_support(far_wall.z, vec3(0,0,-1), fraction, gradient);
+}
+
 // Position Based Fluids: Poly6 for density, Spiky gradient for constraint forces.
 // All kernels are divided by Poly6(0). The rest density uses the same normalization.
 void solve(uint i, bool density_pass) {
@@ -562,14 +584,9 @@ void solve(uint i, bool density_pass) {
             j = link[j];
         }
     }
-    float wall_fraction = 0.0;
-    vec3 wall_gradient = vec3(0.0), far_wall = params.extent_radius.xyz - p;
-    wall_support(p.x, vec3(1,0,0), wall_fraction, wall_gradient);
-    wall_support(p.y, vec3(0,1,0), wall_fraction, wall_gradient);
-    wall_support(p.z, vec3(0,0,1), wall_fraction, wall_gradient);
-    wall_support(far_wall.x, vec3(-1,0,0), wall_fraction, wall_gradient);
-    wall_support(far_wall.y, vec3(0,-1,0), wall_fraction, wall_gradient);
-    wall_support(far_wall.z, vec3(0,0,-1), wall_fraction, wall_gradient);
+    float wall_fraction;
+    vec3 wall_gradient;
+    tank_support(p,wall_fraction,wall_gradient);
     if (density_pass) {
         gradient_sum += wall_gradient;
         float relative_density = density * inv_rest + wall_fraction;
@@ -583,6 +600,91 @@ void solve(uint i, bool density_pass) {
         float limit = 0.3 * params.kernel.w;
         correction[i].xyz = shift * min(1.0, limit / max(length(shift), 1e-8));
     }
+}
+
+// DFSPH projects velocities at fixed particle positions. Using the derivative of
+// the density kernel keeps the density rate and pressure correction consistent.
+void sph_pass(uint i, uint pass) {
+    vec3 p=predicted[i].xyz;
+    vec3 v=particles[i].velocity.xyz;
+    float h=params.kernel.x, inv_h2=1.0/(h*h), inv_rest=params.kernel.y, dt=params.kernel.z;
+    ivec3 cell=cell_of(p);
+    ivec3 lo=max(cell-1,ivec3(0)), hi=min(cell+1,ivec3(params.grid_count.xyz)-1);
+    float density=inv_rest, squared_gradients=0.0, rate=0.0;
+    float own=0.0;
+    if (pass==SPH_VELOCITY || pass==EOS_VELOCITY) own=lambda[i];
+    vec3 gradient_sum=vec3(0.0), change=vec3(0.0), transport=vec3(0.0);
+    for (int z=lo.z; z<=hi.z; ++z)
+    for (int y=lo.y; y<=hi.y; ++y)
+    for (int x=lo.x; x<=hi.x; ++x) {
+        uint j=head[cell_index(ivec3(x,y,z))];
+        while (j!=EMPTY) {
+            vec3 d=p-predicted[j].xyz;
+            float r2=dot(d,d);
+            float t=1.0-r2*inv_h2;
+            if (j!=i && t>0.0) {
+                float w=t*t*t*inv_rest;
+                vec3 gradient=(-6.0*inv_h2*inv_rest*t*t)*d;
+                if (pass==SPH_PROPERTIES) {
+                    density+=w;
+                    gradient_sum+=gradient;
+                    squared_gradients+=dot(gradient,gradient);
+                }
+                if (pass==DIVERGENCE_ERROR || pass==COMPRESSION_ERROR)
+                    rate+=dot(gradient,v-particles[j].velocity.xyz);
+                if (pass==SPH_VELOCITY || pass==EOS_VELOCITY)
+                    change+=(own+lambda[j])*gradient;
+                if (pass==EXTERNAL_VELOCITY || pass==EOS_VELOCITY) {
+                    transport+=params.flow.x*w*(particles[j].velocity.xyz-v);
+                    if (params.capillary.x==0.0) {
+                        float q=sqrt(r2)*sqrt(inv_h2);
+                        float a=4.0*q*(1.0-q);
+                        float strength=a*a*a;
+                        if (q<0.5) strength=2.0*strength-1.0;
+                        transport-=params.flow.y*strength*d*inversesqrt(max(r2,1e-12));
+                    }
+                }
+            }
+            j=link[j];
+        }
+    }
+    float wall_fraction;
+    vec3 wall_gradient;
+    tank_support(p,wall_fraction,wall_gradient);
+    if (pass==SPH_PROPERTIES) {
+        gradient_sum+=wall_gradient;
+        float denominator=squared_gradients+dot(gradient_sum,gradient_sum);
+        correction[i]=vec4(denominator>1e-5 ? 0.55/denominator : 0.0,0,0,density+wall_fraction);
+    } else if (pass==DIVERGENCE_ERROR || pass==COMPRESSION_ERROR) {
+        rate+=dot(wall_gradient,v);
+        vec4 properties=correction[i];
+        // Sparse free-surface samples give an unreliable divergence estimate.
+        float error=pass==COMPRESSION_ERROR ? rate+(properties.w-1.0)/dt
+                   : (properties.w>=0.8 ? rate : 0.0);
+        lambda[i]=-properties.x*max(error,0.0);
+    } else if (pass==SPH_VELOCITY) {
+        canonical[i].velocity=vec4(v+change+own*wall_gradient,0);
+    } else {
+        if (params.capillary.x>0.0) transport+=interface_samples[i].acceleration.xyz;
+        if (pass==EOS_VELOCITY) transport-=change+own*wall_gradient;
+        canonical[i].velocity=vec4(forced_velocity(p,v,dt)+dt*transport,0);
+    }
+}
+
+void commit_particle(uint i, vec3 p) {
+    float dt=params.kernel.z;
+    vec3 v=(p-particles[i].position.xyz)/dt;
+    for (uint id=0; id<params.operation.y; ++id) {
+        // A trapped particle can need a large geometric correction. Limit the kinetic kick.
+        uint slot=id*params.grid_count.w+i;
+        vec3 contact=contacts[slot].xyz/dt;
+        float limit=1.5+length(blocks[id].rows[3].xyz)+length(particles[i].velocity.xyz);
+        vec3 impulse=contact*min(1.0,limit/max(length(contact),1e-7));
+        v+=impulse-contact;
+        contacts[slot].xyz=impulse;
+    }
+    particles[i].velocity=vec4(v*params.dynamics.y,0);
+    particles[i].position=vec4(p,1);
 }
 
 // Blank, Nair & Pöschel (JFM 2024), sections 5 and 6. Liquid is incompressible
@@ -761,11 +863,35 @@ void main() {
     }
     if (i >= params.grid_count.w) return;
     float dt = params.kernel.z;
+    if (pass==EOS_PRESSURE) {
+        // Linear weakly compressible equation of state, with zero tension at the free surface.
+        float density=max(1.0,correction[i].w);
+        lambda[i]=params.block_drag.w*(density-1.0)/(density*density);
+        return;
+    }
+    if (pass==COPY_VELOCITY) {
+        particles[i].velocity=canonical[i].velocity;
+        return;
+    }
+    if (pass==ADVECT) {
+        vec3 p=in_tank(particles[i].position.xyz+dt*canonical[i].velocity.xyz);
+        for (uint id=0; id<body_count; ++id) {
+            vec3 push=cube_separation(id,p);
+            contacts[id*params.grid_count.w+i]=vec4(push,0);
+            p+=push;
+        }
+        commit_particle(i,p);
+        return;
+    }
+    if (pass>=SPH_PROPERTIES) {
+        sph_pass(i,pass);
+        return;
+    }
     if (pass == SEED_PREDICTION) {
         predicted[i] = particles[i].position;
     } else if (pass == PREDICT) {
         vec3 p = particles[i].position.xyz;
-        vec3 v = glass_velocity(p, particles[i].velocity.xyz + vec3(0,-params.dynamics.x,0)*dt, dt);
+        vec3 v = forced_velocity(p, particles[i].velocity.xyz, dt);
         p = in_tank(p + dt*v);
         for (uint id=0; id<body_count; ++id) {
             vec3 push = cube_separation(id,p);
@@ -788,18 +914,7 @@ void main() {
         }
         predicted[i].xyz = p;
     } else if (pass == COMMIT) {
-        vec3 v = (predicted[i].xyz - particles[i].position.xyz) / dt;
-        for (uint id=0; id<body_count; ++id) {
-            // A trapped particle can need a large geometric correction. Limit the kinetic kick.
-            uint slot = id*params.grid_count.w+i;
-            vec3 contact = contacts[slot].xyz / dt;
-            float limit = 1.5 + length(blocks[id].rows[3].xyz) + length(particles[i].velocity.xyz);
-            vec3 impulse = contact * min(1.0, limit/max(length(contact),1e-7));
-            v += impulse-contact;
-            contacts[slot].xyz = impulse;
-        }
-        particles[i].velocity = vec4(v * params.dynamics.y, 0);
-        particles[i].position = predicted[i];
+        commit_particle(i,predicted[i].xyz);
     } else if (pass == DRAW) {
         uint id=particle_ids[i];
         canonical[id]=particles[i];

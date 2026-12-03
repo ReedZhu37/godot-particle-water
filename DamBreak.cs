@@ -54,11 +54,14 @@ public partial class DamBreak : Node3D
         _sessionSettings ??= DefaultSettings;
         var args = OS.GetCmdlineUserArgs();
         bool angleStudy=args.Contains("--verify-contact-angle");
+        bool solverStudy=args.Contains("--verify-solvers");
+        if (solverStudy && args.Contains("--quick"))
+            _sessionSettings=SessionSettings.With(WaterSettings.Resolution, 1);
         bool dropStudy=angleStudy && !args.Contains("--basin");
         float sampleSpacing=dropStudy ? (args.Contains("--fine") ? 0.04f : 0.08f) : 0;
         _solver=new ParticleSolver(SessionSettings, dropStudy ? ContactAngleCheck.SphericalCap(sampleSpacing,90) : null,sampleSpacing);
         _checking = angleStudy || args.Contains("--verify") || args.Contains("--verify-surface") || args.Contains("--verify-blocks") ||
-            args.Contains("--verify-toon") || args.Contains("--study-water-entry");
+            args.Contains("--verify-toon") || args.Contains("--study-water-entry") || solverStudy;
         VerificationControlsClock = _checking;
         _view = new TankView(this);
         _controller = new TankController(this, _view, _solver);
@@ -115,6 +118,7 @@ public partial class DamBreak : Node3D
                 if (OS.GetCmdlineUserArgs().Contains("--study-water-entry")) await SurfaceCheck.CompareStyles(this, entryStudy: true);
                 if (OS.GetCmdlineUserArgs().Contains("--verify-toon")) await SurfaceCheck.CompareStyles(this);
                 if (OS.GetCmdlineUserArgs().Contains("--verify-surface")) await SurfaceCheck.Run(this);
+                if (OS.GetCmdlineUserArgs().Contains("--verify-solvers")) await SolverCheck.CheckSolvers(this);
                 if (OS.GetCmdlineUserArgs().Contains("--verify")) await SolverCheck.Run(this);
                 else if (OS.GetCmdlineUserArgs().Contains("--verify-blocks")) await SolverCheck.CheckMultipleBlocks(this);
                 GetTree().Quit();
@@ -166,12 +170,14 @@ public partial class DamBreak : Node3D
     }
     internal void ResetTank() => ResetWater(WaterStart.Dam);
     private WaterStart _start;
-    internal void ResetWater(WaterStart start)
+    internal void ResetWater(WaterStart start, bool? play = null)
     {
         if (!_ready) return;
         _start = start;
         CancelInteraction();
-        _running = start == WaterStart.Basin; _closed = start == WaterStart.Dam; _steps = 0; _accumulator = 0;
+        _running = play ?? start == WaterStart.Basin;
+        _closed = start == WaterStart.Dam && !_running;
+        _steps = 0; _accumulator = 0;
         _view.Gate(_closed);
         _view.ClearBlocks();
         _waterGeneration++;
@@ -242,6 +248,7 @@ public partial class DamBreak : Node3D
 
     internal void ApplySettings(WaterSettings settings)
     {
+        bool solverChanged = settings.Method != SessionSettings.Method;
         _sessionSettings=settings;
         if (Grid.Level != (int)settings[WaterSettings.Resolution])
         {
@@ -254,9 +261,18 @@ public partial class DamBreak : Node3D
         }
         _panel.UpdateSettings(settings);
         RenderingServer.CallOnRenderThread(Callable.From(() => {
-            _solver.ApplySettings(settings);
-            _view.Water.Settings=settings;
+            try {
+                _solver.ApplySettings(settings);
+                _view.Water.Settings=settings;
+            } catch (Exception e) { Callable.From(() => Fail(e.Message)).CallDeferred(); }
         }));
+        if (solverChanged) ResetWater(_start, _running);
+    }
+
+    internal void SelectSolver(WaterSolver method)
+    {
+        if (WaterSettings.IsSolverEnabled(method))
+            ApplySettings(SessionSettings.With(WaterSettings.Solver, (int)method));
     }
 
     internal LiquidProfile? FindProfile(string id) =>

@@ -12,6 +12,7 @@ internal partial class WaterConsole : Node
     internal void Open() => _limbo.Call("open_console");
 
     private static readonly (string Command, string Method, string Description)[] Commands = {
+        ("water debug solver", nameof(Solver), "选择 pbf、dfsph 或 wcsph，并重播当前场景"),
         ("water list", nameof(ListParameters), "列出水流、玻璃、方块、水面参数及取值范围"),
         ("water get", nameof(GetParameter), "查看指定参数的当前值与默认值"),
         ("water set", nameof(SetParameter), "设置参数，数值位置可输入 default 恢复该项"),
@@ -41,6 +42,8 @@ internal partial class WaterConsole : Node
         Complete("water scene","dam","basin","drops");
         Complete("water view","surface","particles");
         Complete("water throw","foam","pine","steel");
+        Complete("water debug solver", Enum.GetValues<WaterSolver>().Where(WaterSettings.IsSolverEnabled)
+            .Select(method => method.ToString().ToLowerInvariant()).ToArray());
     }
 
     private void Complete(string command,params string[] choices) =>
@@ -139,6 +142,20 @@ internal partial class WaterConsole : Node
     private void Play() { if (!_scene.Running) _scene.Toggle(); }
     private void Pause() { if (_scene.Running) _scene.Toggle(); }
     private void Step() { Pause(); _scene.SingleStep(); }
+
+    private void Solver(string name)
+    {
+        if (name.Length == 0) { Info($"当前 {Settings.Method.ToString().ToUpperInvariant()} · pbf / dfsph / wcsph · APIC 暂缓"); return; }
+        foreach (var method in Enum.GetValues<WaterSolver>())
+        {
+            if (!name.Equals(method.ToString(), StringComparison.OrdinalIgnoreCase)) continue;
+            if (!WaterSettings.IsSolverEnabled(method)) { Error("APIC 实验暂缓。可选 pbf、dfsph 和 wcsph。"); return; }
+            _scene.SelectSolver(method);
+            Info($"求解器 {method.ToString().ToUpperInvariant()}");
+            return;
+        }
+        Error("可选求解器为 pbf、dfsph 和 wcsph。");
+    }
 
     private void View(string mode)
     {

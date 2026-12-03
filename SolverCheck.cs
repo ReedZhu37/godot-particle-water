@@ -6,6 +6,66 @@ using System.Threading.Tasks;
 
 internal static class SolverCheck
 {
+    internal static async Task CheckSolvers(DamBreak scene)
+    {
+        var console = scene.GetNode("/root/LimboConsole");
+        if (scene.SurfaceVisible) scene.ToggleSurface();
+        scene.ResetWater(WaterStart.Dam, false);
+        var initial = await scene.ReadParticles();
+        var menu=scene.FindChild("WaterSolverPicker", true, false) as OptionButton;
+        Require(menu != null && menu.IsItemDisabled(menu.GetItemIndex((int)WaterSolver.Apic)), "APIC 菜单项应处于暂缓状态");
+        scene.SingleStep();
+        var stepBeforeBlock=await scene.ReadParticles();
+        foreach (var command in new[] { "water debug solver apic", "water set solver 3" })
+        {
+            console.Call("execute_command",command,true);
+            Require(scene.StepCount == 1 && DamBreak.SessionSettings.Method == WaterSolver.Pbf &&
+                stepBeforeBlock.SequenceEqual(await scene.ReadParticles()), $"暂缓的 APIC 仍能通过 {command} 切换");
+        }
+        scene.ResetWater(WaterStart.Dam, false);
+        GD.Print("APIC_BLOCKED_OK menu/named_command/numeric_command");
+        var impactStates = new System.Collections.Generic.List<float[]>();
+        foreach (var method in Enum.GetValues<WaterSolver>().Where(WaterSettings.IsSolverEnabled))
+        {
+            console.Call("execute_command",$"water debug solver {method.ToString().ToLowerInvariant()}",true);
+            Require(DamBreak.SessionSettings.Method == method, $"{method}: 控制台未切换求解器");
+            Require(!scene.Running && scene.StepCount == 0, $"{method}: 切换后未复位");
+            Require(initial.SequenceEqual(await scene.ReadParticles()), $"{method}: 溃坝初态不一致");
+            scene.SingleStep();
+            var step = await scene.ReadParticles();
+            Require(scene.StepCount == 1 && !initial.SequenceEqual(step),
+                $"{method}: 单步未产生预期下落");
+            while (scene.StepCount < 125)
+            {
+                scene.Advance(Math.Min(4,125-scene.StepCount));
+                await scene.ToSignal(scene.GetTree(), SceneTree.SignalName.ProcessFrame);
+            }
+            var impact = await scene.ReadParticles();
+            CheckBounds(scene,impact);
+            Require(impact.Where((_,i) => i%8==0).Max() > ParticleSolver.GateX+0.25f, $"{method}: 水未越过闸门");
+            Require(!impactStates.Any(state => state.SequenceEqual(impact)), $"{method}: 重复使用了另一个求解结果");
+            impactStates.Add(impact);
+            float peakSpeed = 0;
+            for (int i=0; i<impact.Length; i+=8)
+                peakSpeed=Math.Max(peakSpeed,new Vector3(impact[i+4],impact[i+5],impact[i+6]).Length());
+            Require(peakSpeed < 35f, $"{method}: 撞底后速度异常 {peakSpeed:F2}");
+            scene.ResetWater(WaterStart.Basin, false);
+            for (int i=0; i<12; i++)
+            {
+                scene.Advance(4);
+                await scene.ToSignal(scene.GetTree(), SceneTree.SignalName.ProcessFrame);
+            }
+            var basin = await scene.ReadParticles();
+            CheckBounds(scene,basin);
+            float basinTop = basin.Where((_,i) => i%8==1).Max();
+            Require(basinTop < 2.1f, $"{method}: 静水异常飞溅，最高粒子 {basinTop:F2}");
+            GD.Print($"SOLVER_OK method={method} particles={scene.Grid.Count} fall_steps=125 peak_speed={peakSpeed:F2} basin_steps=48 basin_top={basinTop:F2}");
+            scene.ResetWater(WaterStart.Dam, false);
+        }
+        scene.SelectSolver(WaterSolver.Pbf);
+        Require(initial.SequenceEqual(await scene.ReadParticles()), "切回 PBF 未恢复初态");
+    }
+
     // Opt-in numerical check; the interactive path never reads back the particle buffer.
     public static async Task Run(DamBreak scene)
     {

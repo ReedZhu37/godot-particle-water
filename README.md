@@ -99,4 +99,18 @@
 
 参数在本次运行中有效，按 R 或切换实验场景会保留设置。`water set resolution 1`、`2`、`3` 分别从 9,600、32,400、76,800 个粒子开始。切换粒子档位需要重建 GPU 缓冲区，会从关闸水柱重新开始。默认使用第 3 档。[LimboConsole v0.8.0](https://github.com/limbonaut/limbo_console/releases/tag/v0.8.0)
 
+## 对比流体求解器
+
+在「模拟 → 流体求解器」选择 PBF、DFSPH 或 WCSPH。切换会恢复当前场景的水体初态、清空已加入的方块和水团，并保留播放或暂停状态。三种求解器都在 GPU 上运行，并共用粒子和水面视图。
+
+| 求解器 | 控制台指令 | 压力处理 |
+| --- | --- | --- |
+| PBF（默认） | `water debug solver pbf` | 迭代修正粒子位置 |
+| DFSPH | `water debug solver dfsph` | 迭代修正速度散度和预测密度 |
+| WCSPH | `water debug solver wcsph` | 用状态方程计算压力，在固定步内使用多个声学子步 |
+
+`water set iterations` 调整迭代预算，DFSPH 的两轮校正各用这份预算。`water set wc_sound_speed 24` 调整 WCSPH 的声速。较高声速会降低可压缩性，也会增加子步数。
+
+APIC 暂缓接入。线性速度传输配合较低内聚力能让撞壁后的水幕破碎一些，15 秒静水对照仍有液面漂移。求解器菜单显示暂缓状态，控制台拒绝切换。
+
 立方水池已在 Windows、Direct3D 12、RTX 5080 Laptop GPU 上通过连续加水、溃坝、液桥形成与断开、方块沉浮及遮挡测试。[求解器、水面重建与验证命令](README.txt)

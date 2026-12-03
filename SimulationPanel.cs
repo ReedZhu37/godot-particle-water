@@ -11,6 +11,7 @@ internal sealed class SimulationPanel
     private readonly Button _display, _style;
     private readonly VBoxContainer _particleColors = new() { Visible = false };
     private readonly OptionButton _liquid = new() { Name="LiquidPicker", FocusMode=Control.FocusModeEnum.None };
+    private readonly OptionButton _solver = new() { Name="WaterSolverPicker", FocusMode=Control.FocusModeEnum.None };
     private readonly IReadOnlyList<LiquidProfile> _profiles;
     private readonly StringName _fontColor = "font_color";
     private readonly SystemFont _font = new() { FontNames = new[] { "PingFang SC", "Microsoft YaHei UI",
@@ -93,6 +94,17 @@ internal sealed class SimulationPanel
         simulation.AddChild(addWater);
         _waterCount=Text("",13,"a8bbc3");
         simulation.AddChild(_waterCount);
+        simulation.AddChild(Text("流体求解器",13,"a8bbc3"));
+        _solver.AddThemeFontOverride("font",_font);
+        foreach (var method in Enum.GetValues<WaterSolver>())
+        {
+            bool enabled=WaterSettings.IsSolverEnabled(method);
+            string label=method.ToString().ToUpperInvariant();
+            _solver.AddItem(enabled ? label : $"{label}（暂缓）", (int)method);
+            _solver.SetItemDisabled(_solver.ItemCount-1, !enabled);
+        }
+        _solver.ItemSelected += index => parent.SelectSolver((WaterSolver)_solver.GetItemId((int)index));
+        simulation.AddChild(_solver);
         WaterCount(parent.Grid.Count);
 
         scenes.AddChild(Text("液体",13,"a8bbc3"));
@@ -216,6 +228,7 @@ internal sealed class SimulationPanel
 
     public void UpdateSettings(WaterSettings settings)
     {
+        _solver.Select(_solver.GetItemIndex((int)settings.Method));
         int selection=0;
         while (selection<_profiles.Count && !_profiles[selection].Matches(settings)) selection++;
         _liquid.Select(selection);

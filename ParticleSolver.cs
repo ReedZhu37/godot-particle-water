@@ -36,7 +36,15 @@ internal sealed class ParticleSolver
     private const int MaxGroupsPerBlock = 128;
     private const int BlockPartialBytes = 4 * 40 * sizeof(uint) + 2 * 16;
     private int BlockGroups => Math.Min(MaxGroupsPerBlock, (Count + 63) / 64);
-    private enum Pass { Predict, ClearGrid, BuildGrid, Density, Delta, Apply, Commit, Draw, MoveCube, ReactCube, CohesiveDelta, SeedPrediction, PickCube, RawNormals, SmoothNormals, CapillaryForce, CollideBlocks, DrawBlocks, CountCells, AllocateCells, GatherParticles, SampleBlockWater, SumBlockContacts }
+    private enum Pass
+    {
+        Predict, ClearGrid, BuildGrid, Density, Delta, Apply, Commit, Draw, MoveCube, ReactCube,
+        CohesiveDelta, SeedPrediction, PickCube, RawNormals, SmoothNormals, CapillaryForce,
+        CollideBlocks, DrawBlocks, CountCells, AllocateCells, GatherParticles, SampleBlockWater,
+        SumBlockContacts, SphProperties, DivergenceError, CompressionError, SphVelocity,
+        CopyVelocity, ExternalVelocity, Advect, EosPressure, EosVelocity
+    }
+    private int _wcSubsteps = 1;
 
     private readonly Vector3I _grid;
     private readonly List<Rid> _owned = new();
@@ -129,7 +137,7 @@ internal sealed class ParticleSolver
             throw new InvalidOperationException("需要支持计算着色器的 Forward+ 渲染设备。");
         if (!string.IsNullOrEmpty(spirv.CompileErrorCompute))
             throw new InvalidOperationException(spirv.CompileErrorCompute);
-        _shader = Own(_rd.ShaderCreateFromSpirV(spirv, "Particle PBF"));
+        _shader = Own(_rd.ShaderCreateFromSpirV(spirv, "Particle fluid"));
         _pipeline = Own(_rd.ComputePipelineCreate(_shader));
         int capacity=Grid.Capacity;
         _state = Own(_rd.StorageBufferCreate((uint)capacity*32));
@@ -180,18 +188,25 @@ internal sealed class ParticleSolver
     {
         _settings=settings;
         float invRest = 1f / RestDensity();
+        // Leave room for gravity-driven flow in the acoustic CFL budget.
+        float soundSpeed = settings[WaterSettings.WcSoundSpeed];
+        float speed = MathF.Sqrt(2 * settings[WaterSettings.Gravity] * Tank.Y) + 3;
+        _wcSubsteps = settings.Method == WaterSolver.Wcsph
+            ? Mathf.CeilToInt(Dt * (soundSpeed + speed) / (0.25f * Support))
+            : 1;
+        float dt = Dt / _wcSubsteps;
         for (int pass = 0; pass < _constants.Length; pass++)
         {
             uint U(float f) => BitConverter.SingleToUInt32Bits(f);
             uint[] words = { (uint)_grid.X, (uint)_grid.Y, (uint)_grid.Z, (uint)Count,
-                U(Tank.X), U(Tank.Y), U(Tank.Z), U(Grid.Radius), U(Support), U(invRest), U(Dt),
+                U(Tank.X), U(Tank.Y), U(Tank.Z), U(Grid.Radius), U(Support), U(invRest), U(dt),
                 U(Spacing), (uint)pass, (uint)_materials.Count, (uint)BlockGroups, 0,
                 U(settings[WaterSettings.Viscosity]), U(settings[WaterSettings.Cohesion]),
                 U(settings[WaterSettings.GlassAdhesion]), U(settings[WaterSettings.GlassDrag]),
-                U(settings[WaterSettings.Gravity]), U(MathF.Exp(-Dt*settings[WaterSettings.Damping])),
+                U(settings[WaterSettings.Gravity]), U(MathF.Exp(-dt*settings[WaterSettings.Damping])),
                 U(settings[WaterSettings.Repulsion]), U(settings[WaterSettings.Relaxation]),
                 U(settings[WaterSettings.BlockLinearDrag]), U(settings[WaterSettings.BlockQuadraticDrag]),
-                U(settings[WaterSettings.BlockSpinDrag]), 0,
+                U(settings[WaterSettings.BlockSpinDrag]), U(soundSpeed * soundSpeed),
                 U(settings[WaterSettings.SurfaceTension]), U(Mathf.DegToRad(settings[WaterSettings.ContactAngle])),
                 U(Mathf.DegToRad(SolidExtensionAngle(settings[WaterSettings.ContactAngle]))), U(5*Spacing) };
             _constants[pass] = MemoryMarshal.AsBytes(words.AsSpan()).ToArray();
@@ -379,28 +394,16 @@ internal sealed class ParticleSolver
             Dispatch(list, Pass.Density);
         }
         for (int s = 0; s < steps; s++)
+        for (int substep = 0; substep < _wcSubsteps; substep++)
         {
             if (_materials.Count > 0) {
                 Dispatch(list, Pass.SampleBlockWater);
                 Dispatch(list, Pass.MoveCube);
             }
             if (_materials.Count > 1) Dispatch(list, Pass.CollideBlocks);
-            Dispatch(list, Pass.Predict);
-            for (int iteration = 0; iteration < (int)_settings[WaterSettings.Iterations]; iteration++)
-            {
-                Dispatch(list, Pass.ClearGrid);
-                Dispatch(list, Pass.BuildGrid);
-                Dispatch(list, Pass.Density);
-                if (iteration==0 && _settings[WaterSettings.SurfaceTension]>0)
-                {
-                    Dispatch(list, Pass.RawNormals);
-                    Dispatch(list, Pass.SmoothNormals);
-                    Dispatch(list, Pass.CapillaryForce);
-                }
-                Dispatch(list, iteration == 0 ? Pass.CohesiveDelta : Pass.Delta);
-                Dispatch(list, Pass.Apply);
-            }
-            Dispatch(list, Pass.Commit);
+            int iterations = (int)_settings[WaterSettings.Iterations];
+            if (_settings.Method == WaterSolver.Pbf) AdvancePbf(list, iterations);
+            else AdvanceAlternative(list, iterations);
             if (_materials.Count > 0) {
                 Dispatch(list, Pass.SumBlockContacts);
                 Dispatch(list, Pass.ReactCube);
@@ -409,6 +412,61 @@ internal sealed class ParticleSolver
         if (_materials.Count > 0) Dispatch(list, Pass.DrawBlocks);
         Dispatch(list, Pass.Draw);
         _rd.ComputeListEnd();
+    }
+
+    private void AdvancePbf(long list, int iterations)
+    {
+        Dispatch(list, Pass.Predict);
+        for (int iteration = 0; iteration < iterations; iteration++)
+        {
+            Dispatch(list, Pass.ClearGrid);
+            Dispatch(list, Pass.BuildGrid);
+            Dispatch(list, Pass.Density);
+            if (iteration == 0) DispatchCapillarity(list);
+            Dispatch(list, iteration == 0 ? Pass.CohesiveDelta : Pass.Delta);
+            Dispatch(list, Pass.Apply);
+        }
+        Dispatch(list, Pass.Commit);
+    }
+
+    private void AdvanceAlternative(long list, int iterations)
+    {
+        Dispatch(list, Pass.SeedPrediction);
+        Dispatch(list, Pass.ClearGrid);
+        Dispatch(list, Pass.BuildGrid);
+        Dispatch(list, Pass.SphProperties);
+        DispatchCapillarity(list);
+        if (_settings.Method == WaterSolver.Dfsph)
+        {
+            ProjectSph(list, Pass.DivergenceError, iterations);
+            Dispatch(list, Pass.ExternalVelocity);
+            Dispatch(list, Pass.CopyVelocity);
+            ProjectSph(list, Pass.CompressionError, iterations);
+        }
+        else
+        {
+            Dispatch(list, Pass.EosPressure);
+            Dispatch(list, Pass.EosVelocity);
+        }
+        Dispatch(list, Pass.Advect);
+    }
+
+    private void DispatchCapillarity(long list)
+    {
+        if (_settings[WaterSettings.SurfaceTension] <= 0) return;
+        Dispatch(list, Pass.RawNormals);
+        Dispatch(list, Pass.SmoothNormals);
+        Dispatch(list, Pass.CapillaryForce);
+    }
+
+    private void ProjectSph(long list, Pass error, int iterations)
+    {
+        for (int iteration = 0; iteration < iterations; iteration++)
+        {
+            Dispatch(list, error);
+            Dispatch(list, Pass.SphVelocity);
+            Dispatch(list, Pass.CopyVelocity);
+        }
     }
 
     private void Dispatch(long list, Pass pass)

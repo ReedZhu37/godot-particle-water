@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 
+internal enum WaterSolver { Pbf, Dfsph, Wcsph, Apic }
+
 // A published snapshot is read-only. UI and render-thread work can retain different snapshots.
 internal sealed class WaterSettings
 {
@@ -17,9 +19,9 @@ internal sealed class WaterSettings
     public static readonly Parameter ContactAngle = Define("contact_angle", 60f, 15f, 150f, "玻璃平衡接触角（度），用于 CSF 表面张力");
     public static readonly Parameter Damping = Define("damping", 0.09f, 0f, 3f, "水粒子整体速度衰减率（每秒）");
     public static readonly Parameter Gravity = Define("gravity", 9.81f, 0f, 30f, "水和方块共同使用的重力加速度");
-    public static readonly Parameter Iterations = Define("iterations", 3f, 1f, 8f, "每步密度求解次数", true);
-    public static readonly Parameter Repulsion = Define("repulsion", 0.00342f, 0f, 0.012f, "防止粒子聚团的人工压力系数");
-    public static readonly Parameter Relaxation = Define("relaxation", 0.0512f, 0.005f, 0.5f, "密度约束的松弛系数");
+    public static readonly Parameter Iterations = Define("iterations", 3f, 1f, 8f, "每步迭代预算，用于 PBF 和 DFSPH", true);
+    public static readonly Parameter Repulsion = Define("repulsion", 0.00342f, 0f, 0.012f, "PBF 防止粒子聚团的人工压力系数");
+    public static readonly Parameter Relaxation = Define("relaxation", 0.0512f, 0.005f, 0.5f, "PBF 密度约束的松弛系数");
     public static readonly Parameter BlockLinearDrag = Define("block_drag", 1.35f, 0f, 8f, "方块在水中的线性阻力");
     public static readonly Parameter BlockQuadraticDrag = Define("block_drag_squared", 0.72f, 0f, 4f, "方块在水中的二次阻力");
     public static readonly Parameter BlockSpinDrag = Define("block_spin_drag", 2f, 0f, 10f, "浸没后方块的旋转阻力");
@@ -35,6 +37,11 @@ internal sealed class WaterSettings
     public static readonly Parameter Glint = Define("glint", 0.52f, 0f, 2f, "水面高光强度");
     public static readonly Parameter SurfaceStrokes = Define("surface_strokes", 1f, 0f, 1f, "动画水面断续白纹的不透明度");
     public static readonly Parameter Resolution = Define("resolution", 3f, 1f, 3f, "初始粒子档位 1/2/3（9600/32400/76800），切换会重新开局", true);
+
+    public static readonly Parameter Solver = Define("solver", 0f, 0f, (int)WaterSolver.Wcsph, "求解器 0 PBF、1 DFSPH、2 WCSPH，切换会复位", true);
+    public static readonly Parameter WcSoundSpeed = Define("wc_sound_speed", 24f, 8f, 60f, "WCSPH 声速，越高越难压缩，所需子步越多");
+    public WaterSolver Method => (WaterSolver)this[Solver];
+    public static bool IsSolverEnabled(WaterSolver method) => (int)method >= Solver.Min && (int)method <= Solver.Max;
 
     public static readonly Parameter[] MaterialDensity = MaterialParameters("density", "相对水密度", 0.05f, 12f, m => m.Density());
     public static readonly Parameter[] MaterialFriction = MaterialParameters("friction", "箱壁摩擦", 0, 2, m => m.Contact().Friction);

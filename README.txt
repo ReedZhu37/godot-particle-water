@@ -50,6 +50,8 @@ Shaders/*.gdshader        水箱、粒子、方块外观和水下边缘着色器
 macOS 默认 Metal，Windows 默认 Direct3D 12。也可以用 --rendering-driver vulkan 指定 Vulkan。使用 Forward+ 渲染器。Windows Desktop 预设使用 .NET 导出模板；首次跨平台发布有可能需要还原目标平台的 .NET 运行时包。
 
 自动验证
+
+使用 --path . -- --verify-solvers 检查 APIC 的菜单及命令入口已禁用，并对 PBF、DFSPH、WCSPH 验证切换、同初态复位、单步开闸、撞底后的有界状态和静水稳定性。每个可用求解器各输出一行 SOLVER_OK。追加 --quick 可在 9,600 粒子档运行。
 完成资源导入和 C# 构建后，在项目目录运行 Godot 4.7.2 .NET 的可执行文件，参数为
   --path . -- --verify
 单独运行 --path . -- --verify-blocks 可检查三种材质同槽沉浮、第五块加入时的扩容、前后遮挡拾取、碰撞传力和堆叠，成功时输出 MULTI_BLOCK_OK。追加 --snapshots=已存在的目录可保存多方块同槽画面。
