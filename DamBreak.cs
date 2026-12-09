@@ -18,6 +18,7 @@ public partial class DamBreak : Node3D
     private bool _reloadQueued;
     private TankView _view = null!;
     private TankController _controller = null!;
+    private TankAudio? _audio;
     private SimulationPanel _panel = null!;
     private ColorRect _pixelDisplay = null!;
     private bool _ready, _running, _checking;
@@ -77,6 +78,7 @@ public partial class DamBreak : Node3D
         VerificationControlsClock = _checking;
         _view = new TankView(this);
         _controller = new TankController(this, _view, _solver);
+        if (!_checking) _audio = new TankAudio(this);
         GetWindow().FocusExited += CancelInteraction;
         GetWindow().MouseExited += _controller.PointerExited;
         _view.Water.Settings = SessionSettings;
@@ -177,6 +179,7 @@ public partial class DamBreak : Node3D
     private void Fail(string message)
     {
         _ready = _running = false;
+        _audio?.Silence(_view.TankTransform.Basis.Inverse() * Vector3.Down);
         GD.PushError(message);
         _panel.Error("GPU 初始化或运行失败 · 详见输出");
         if (_checking) GetTree().Quit(1);
@@ -227,6 +230,7 @@ public partial class DamBreak : Node3D
     {
         if (!_ready) return;
         _running = !_running;
+        _audio?.Silence(_view.TankTransform.Basis.Inverse() * Vector3.Down);
         if (!_running) _controller.StopStroking();
         _accumulator = 0;
         Refresh();
@@ -243,6 +247,7 @@ public partial class DamBreak : Node3D
         _start = start;
         CancelInteraction();
         ResetTankRotation();
+        _audio?.Silence(Vector3.Down, clearBodies: true);
         _running = play ?? start is WaterStart.Fall or WaterStart.Basin;
         _steps = 0;
         _accumulator = 0;
@@ -317,9 +322,16 @@ public partial class DamBreak : Node3D
         WaterStir stir = steps > 0 ? _controller.ConsumeStir(steps) : default;
         Vector3? emitter = _controller.EmitterPosition;
         int generation = _waterGeneration;
+        bool audible = _audio != null && _running && steps > 0;
+        if (audible) _audio!.Advance(stir, _view.TankTransform.Basis.Inverse() * Vector3.Down, steps * ParticleSolver.Dt);
+        bool sampleContacts = audible && _view.HasBlock && (_steps + steps) / 4 != _steps / 4;
+        int audioGeneration = _audio?.Generation ?? 0;
         RenderingServer.CallOnRenderThread(Callable.From(() => {
             int previousCount = _solver.Count;
             _solver.Advance(steps, stir, emitter);
+            if (sampleContacts) _solver.ReadBodyWaterContacts(contacts => Callable.From(() => {
+                if (_ready && _running && _audio?.Generation == audioGeneration) _audio.OnWaterContacts(contacts);
+            }).CallDeferred());
             int count = _solver.Count;
             if (count != previousCount) Callable.From(() => {
                 if (!_ready || generation != _waterGeneration) return;

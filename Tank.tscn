@@ -1,4 +1,4 @@
-[gd_scene load_steps=13 format=3]
+[gd_scene load_steps=16 format=3]
 
 [ext_resource type="Script" path="res://DamBreak.cs" id="1"]
 [ext_resource type="Script" path="res://LiquidProfile.cs" id="profile"]
@@ -8,16 +8,29 @@
 [ext_resource type="Resource" path="res://Profiles/honey.tres" id="honey"]
 [ext_resource type="Shader" path="res://Shaders/pixel_display.gdshader" id="pixel_display"]
 [ext_resource type="Shader" path="res://Shaders/BoxInterior.gdshader" id="box_interior"]
+[ext_resource type="Shader" path="res://Shaders/SkylightAir.gdshader" id="skylight_air"]
+[ext_resource type="Texture2D" path="res://Environments/skylight-aperture.png" id="aperture"]
 
 [sub_resource type="Environment" id="RoomEnvironment"]
 background_mode = 1
-background_color = Color(0.645, 0.649, 0.653, 1)
+background_color = Color(0.34, 0.42, 0.50, 1)
 ambient_light_source = 2
-ambient_light_color = Color(0.796078, 0.87451, 0.921569, 1)
-ambient_light_energy = 0.72
+ambient_light_color = Color(0.68, 0.79, 0.91, 1)
+ambient_light_energy = 0.39
+volumetric_fog_enabled = true
+volumetric_fog_density = 0.0
+volumetric_fog_ambient_inject = 0.0
+volumetric_fog_length = 32.0
+
+[sub_resource type="ShaderMaterial" id="BeamAir"]
+shader = ExtResource("skylight_air")
+shader_parameter/aperture_mask = ExtResource("aperture")
 
 [sub_resource type="ShaderMaterial" id="RoomMaterial"]
 shader = ExtResource("box_interior")
+shader_parameter/wall_color = Color(0.53, 0.60, 0.65, 1)
+shader_parameter/floor_color = Color(0.61, 0.67, 0.69, 1)
+shader_parameter/ceiling_color = Color(0.67, 0.72, 0.74, 1)
 
 [sub_resource type="BoxMesh" id="RoomMesh"]
 material = SubResource("RoomMaterial")
@@ -32,6 +45,42 @@ LiquidProfiles = Array[ExtResource("profile")]([ExtResource("water"), ExtResourc
 
 [node name="WorldEnvironment" type="WorldEnvironment" parent="."]
 environment = SubResource("RoomEnvironment")
+
+[node name="KeyLight" type="SpotLight3D" parent="."]
+position = Vector3(-4.4, 10.9, 4.8)
+rotation = Vector3(-0.875807, -1.398605, -0.45)
+light_color = Color(1, 0.895, 0.74, 1)
+light_energy = 11.8
+light_size = 0.22
+light_volumetric_fog_energy = 3.9
+light_projector = ExtResource("aperture")
+shadow_enabled = true
+spot_range = 35.0
+spot_attenuation = 0.52
+spot_angle = 16.0
+spot_angle_attenuation = 0.48
+
+[node name="BeamAir" type="FogVolume" parent="KeyLight"]
+position = Vector3(0, 0, -9)
+size = Vector3(14, 14, 18)
+material = SubResource("BeamAir")
+
+[node name="TopFill" type="SpotLight3D" parent="."]
+position = Vector3(0.7, 10.2, 5.3)
+rotation = Vector3(-1.26, -0.93, 0)
+light_color = Color(0.72, 0.86, 1, 1)
+light_energy = 1.45
+light_volumetric_fog_energy = 0.0
+spot_range = 23.0
+spot_attenuation = 0.45
+spot_angle = 44.0
+spot_angle_attenuation = 1.15
+
+[node name="SkyBounce" type="DirectionalLight3D" parent="."]
+rotation = Vector3(-0.67, 0.46, 0)
+light_color = Color(0.79, 0.88, 1, 1)
+light_energy = 0.36
+light_volumetric_fog_energy = 0.0
 
 [node name="BoxInterior" type="MeshInstance3D" parent="."]
 transform = Transform3D(26.6763, 0, -4.16826, 0, 19, 0, 4.16826, 0, 26.6763, 3.2, 8, 3.2)

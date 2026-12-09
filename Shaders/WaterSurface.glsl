@@ -7,10 +7,15 @@ layout(set=0,binding=2,rgba16f) uniform restrict image2D scene;
 layout(set=0,binding=3,rgba16f) uniform restrict image2D background;
 layout(set=0,binding=4) uniform sampler2D wave_mask;
 layout(set=0,binding=5) uniform sampler2D sparkle_mask;
+struct Spot {
+    vec4 position_range, direction_cos, color_energy, falloff_specular, projector_right_scale;
+};
 layout(set=0,binding=6,std140) uniform TankBasis {
     mat3 tank_to_world;
+    Spot spot_lights[2];
 };
 layout(set=0,binding=7,r32f) uniform restrict writeonly image2D focus_depth;
+layout(set=0,binding=8) uniform sampler2D key_projector;
 layout(push_constant,std430) uniform Camera {
     vec4 right,up,back; // camera axes; w components hold eye position
     vec4 scale_clip;   // world units per pixel, near, far
@@ -46,10 +51,13 @@ vec3 surface_ink(vec3 hit, vec3 n, vec3 world_normal, float cosine) {
     float under = textureGrad(wave_mask, under_uv, dx * 0.71, dy * 0.71).r;
     vec2 glint_uv = crest_uv * 0.78 + vec2(0.11, 0.07) - vec2(0.012, 0.006) * t;
     float glints = textureGrad(sparkle_mask, glint_uv, dx * 0.78, dy * 0.78).r;
-    float ink = smoothstep(0.31, 0.69, crest);
-    float breakup = smoothstep(0.13, 0.67, under + 0.40 * glints);
-    float glint = smoothstep(mix(0.83, 0.56, pc.strokes.z), 0.96, glints);
-    return vec3(under, ink, ink * max(breakup, glint));
+    float ink = smoothstep(0.08, 0.96, crest);
+    // Break the moving ridges into strokes longer than the occasional mask intersections.
+    float phase = 0.5 + 0.25 * sin(dot(crest_uv, vec2(8.2, 4.1)))
+                      + 0.25 * cos(dot(crest_uv, vec2(-4.7, 9.4)));
+    float glint = smoothstep(mix(0.81, 0.51, pc.strokes.z), 0.98, glints);
+    float stroke = smoothstep(0.32, 0.76, phase + 0.15 * under + 0.16 * glint);
+    return vec3(under, ink, ink * stroke);
 }
 
 // Follow world gravity to the supporting tank face, even when the tank is tilted.
@@ -75,31 +83,75 @@ float pool_support(vec3 hit) {
     return smoothstep(0.35 * pc.optics.x, pc.optics.x, weakest);
 }
 
-// Flat pigment bands follow optical thickness. The free surface alone receives painted accents.
-vec3 toon_water(vec3 through, vec3 hit, vec3 n, vec3 world_normal, float thickness, bool on_wall, float cosine, float highlight) {
-    float depth = thickness * pc.optics.z;
-    float deep_band = smoothstep(0.48, 0.66, depth);
-    vec3 pigment = mix(vec3(0.085, 0.73, 0.74), vec3(0.012, 0.31, 0.55), deep_band);
-    float opacity = (0.38 + 0.44 * deep_band) * smoothstep(0.0, 0.07, depth);
-    vec3 body = mix(through, pigment, opacity);
-    if (on_wall) return body;
+struct SurfaceLight {
+    vec3 diffuse, specular;
+};
 
-    float top = smoothstep(0.46, 0.60, world_normal.y);
-    float slope = smoothstep(0.10, 0.62, length(world_normal.xz));
-    float sky = 1.0 - cosine;
-    body = mix(body, vec3(0.06, 0.54, 0.66), top * (0.20 + 0.16 * sky));
-    float rim = (1.0 - smoothstep(0.12, 0.27, cosine)) * smoothstep(0.0, 0.42, world_normal.y);
-    float shine = smoothstep(0.964, 0.984, highlight) * mix(0.32, 0.88, slope);
-    float accent = max(0.78 * rim, shine) * clamp(pc.optics.w * 1.9, 0.0, 1.0);
+// Lit and shaded pigment share the same optical thickness and moving surface normals.
+vec3 toon_water(vec3 through, vec3 hit, vec3 n, vec3 world_normal, float thickness,
+                bool on_wall, float cosine, SurfaceLight key, SurfaceLight fill) {
+    float depth = thickness * pc.optics.z;
+    float deep = 1.0 - exp(-0.82 * depth);
+    const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    float irradiance = dot(key.diffuse, luma);
+    float sun = irradiance / (irradiance + 1.15);
+    vec3 shade = mix(vec3(0.009, 0.095, 0.235), vec3(0.004, 0.046, 0.145), deep);
+    shade *= 1.0 + 0.32 * (1.0 - exp(-fill.diffuse));
+    vec3 teal = mix(vec3(0.015, 0.31, 0.43), vec3(0.009, 0.18, 0.32), deep);
+    vec3 sunlit = mix(vec3(0.14, 0.86, 0.81), vec3(0.048, 0.60, 0.65), deep);
+    // Overlapping ramps keep a continuous blue-to-teal shoulder as a wave turns into the light.
+    vec3 pigment = mix(shade, teal, smoothstep(0.0, 0.54, sun));
+    pigment = mix(pigment, sunlit, smoothstep(0.26, 0.83, sun));
+    float opacity = (0.56 + 0.31 * deep) * smoothstep(0.0, 0.18, depth);
+    vec3 body = mix(through, pigment, opacity);
+    vec3 reflection = key.specular + fill.specular;
+    if (on_wall) return body + reflection;
+
+    float slope = smoothstep(0.04, 0.66, length(world_normal.xz));
+    float grazing = (1.0 - cosine) * (1.0 - cosine);
+    vec3 sky = mix(vec3(0.052, 0.21, 0.36), vec3(0.28, 0.71, 0.76), sun);
+    body = mix(body, sky, 0.42 * grazing);
+    float rim = (1.0 - smoothstep(0.06, 0.37, cosine)) * smoothstep(0.04, 0.52, world_normal.y);
+    float accent = (0.13 + 0.31 * sun) * rim * clamp(pc.optics.w * 1.9, 0.0, 1.0);
     float coverage = pc.strokes.x * smoothstep(0.27, 0.66, world_normal.y) * smoothstep(0.08, 0.23, thickness);
     if (coverage > 0.0) coverage *= pool_support(hit);
     if (coverage > 0.0) {
         vec3 ink = surface_ink(hit, n, world_normal, cosine);
-        body = mix(body, vec3(0.025, 0.32, 0.49), coverage * 0.27 * ink.x);
-        body = mix(body, vec3(0.24, 0.70, 0.74), coverage * 0.45 * ink.y);
-        accent = max(accent, coverage * mix(0.62 * ink.z, max(ink.z, 0.88 * ink.y), slope));
+        body *= 1.0 - coverage * 0.07 * ink.x;
+        body = mix(body, sky, coverage * 0.18 * ink.y);
+        accent = max(accent, coverage * ink.z * (0.17 + 0.45 * sun + 0.14 * slope));
     }
-    return mix(body, vec3(0.83, 0.98, 1.0), accent);
+    return mix(body, vec3(0.82, 0.96, 0.92), accent) + reflection;
+}
+
+SurfaceLight spot_light(Spot light, vec3 hit, vec3 normal, vec3 reflected, bool toon) {
+    SurfaceLight unlit = SurfaceLight(vec3(0.0), vec3(0.0));
+    if (light.color_energy.a <= 0.0) return unlit;
+    vec3 to_light = light.position_range.xyz - hit;
+    float dist = max(0.01, length(to_light));
+    if (dist >= light.position_range.w) return unlit;
+    vec3 dir = to_light / dist;
+    float cone_cos = dot(-dir, light.direction_cos.xyz);
+    float facing = dot(normal, dir);
+    if (cone_cos <= light.direction_cos.w || facing <= 0.0) return unlit;
+
+    float rim = max(0.0001, (1.0 - cone_cos) / max(0.0001, 1.0 - light.direction_cos.w));
+    float cone = 1.0 - pow(rim, 1.0 / max(0.01, light.falloff_specular.y));
+    float range_fade = 1.0 - pow(dist / light.position_range.w, 4.0);
+    float energy = light.color_energy.a * cone * range_fade * range_fade * pow(dist, -light.falloff_specular.x);
+    float highlight = max(0.0, dot(reflected, dir));
+    float glint = toon ? 0.22 * pow(highlight, 16.0) + 0.39 * pow(highlight, 72.0)
+                       : 0.27 * pow(highlight, 12.0) + 0.65 * pow(highlight, 96.0);
+    vec3 radiance = light.color_energy.rgb * energy;
+    if (light.projector_right_scale.w > 0.0) {
+        // Godot's spot shadow projection uses +X right; the projector atlas flips Y.
+        vec3 right = light.projector_right_scale.xyz;
+        vec3 up = cross(right, light.direction_cos.xyz);
+        vec2 uv = 0.5 + vec2(dot(-dir, right), dot(dir, up)) * (light.projector_right_scale.w / cone_cos);
+        vec4 aperture = textureLod(key_projector, uv, 0.0);
+        radiance *= aperture.rgb * aperture.a;
+    }
+    return SurfaceLight(radiance * facing, radiance * glint * pc.optics.w * light.falloff_specular.z);
 }
 
 void main() {
@@ -159,24 +211,27 @@ void main() {
     bool toon = pc.strokes.w > 0.5;
     vec3 world_normal=tank_to_world*n;
     vec3 reflected=tank_to_world*reflect(-pc.back.xyz,n);
-    vec3 light_dir = toon ? vec3(-0.59, 0.73, -0.35) : vec3(-0.36, 0.69, -0.62);
-    float highlight=max(0.0,dot(reflected,normalize(light_dir)));
+    vec3 hit = origin + direction * front;
+    vec3 center = 0.5 * pc.tank.xyz;
+    vec3 world_hit = center + tank_to_world * (hit - center);
     vec2 bend=vec2(-dot(n,pc.right.xyz),dot(n,pc.up.xyz))*(pc.optics.y*min(1.0,thickness))/pc.scale_clip.xy;
     if (toon) bend *= 0.23;
     ivec2 sample_at=clamp(p+ivec2(round(bend)),ivec2(0),size-1);
     if(sample_at.x<split || opaque_depth(sample_at)<front) sample_at=p;
     vec3 through = imageLoad(background,sample_at).rgb;
+    SurfaceLight key = spot_light(spot_lights[0], world_hit, world_normal, reflected, toon);
+    SurfaceLight fill = spot_light(spot_lights[1], world_hit, world_normal, reflected, toon);
     vec3 color;
     if (toon) {
-        color = toon_water(through, origin + direction * front, n, world_normal, thickness, on_wall, cosine, highlight);
+        color = toon_water(through, hit, n, world_normal, thickness, on_wall, cosine, key, fill);
     } else {
         float fresnel=0.0204+0.9796*pow(1.0-cosine,5.0);
         vec3 sky=mix(vec3(0.045,0.12,0.18),vec3(0.66,0.91,1.08),smoothstep(-0.48,0.42,reflected.y));
-        float glint=0.27*pow(highlight,12.0)+0.65*pow(highlight,96.0);
         vec3 trans=exp(-vec3(2.00,0.84,0.54)*thickness*pc.optics.z);
         vec3 deep=vec3(0.017,0.33,0.46)*(0.70+0.30*max(world_normal.y,0.0));
         vec3 water=through*trans+deep*(1.0-trans);
-        color=mix(water,sky,fresnel)+glint*vec3(0.79,0.91,1.0)*pc.optics.w;
+        color=mix(water,sky,fresnel);
+        color += (key.diffuse + fill.diffuse) * (0.06 + 0.16 * color) + key.specular + fill.specular;
     }
     vec4 original=imageLoad(background,p);
     float coverage=smoothstep(0.0,max(0.016,pc.scale_clip.y*2.0),thickness);

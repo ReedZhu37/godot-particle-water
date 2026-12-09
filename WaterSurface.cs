@@ -10,7 +10,15 @@ internal partial class WaterSurface : CompositorEffect
     private RD _rd = null!;
     private Rid _shader, _pipeline, _sampler, _linear, _background, _tankBasis;
     private Transform3D _worldToTank = Transform3D.Identity;
+    // Each spot occupies five vec4s in std140, immediately after the tank's three padded axes.
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly record struct Spot(Vector4 PositionRange, Vector4 DirectionCos, Vector4 ColorEnergy,
+        Vector4 FalloffSpecular, Vector4 ProjectorRightScale);
+    private const uint BasisBytes = 48, SpotBytes = 80;
+    private readonly Spot[] _spotLights = new Spot[2];
     private Texture2D _waveMask = null!, _sparkleMask = null!;
+    private Texture2D? _keyProjector;
+    private Rid _projectorTexture;
     private Curve _shimmer = null!;
     private Rid _waveTexture, _sparkleTexture, _waveSampler;
     private Rid _set, _color, _depth, _focusDepth;
@@ -42,8 +50,9 @@ internal partial class WaterSurface : CompositorEffect
             throw new InvalidOperationException(spirv.CompileErrorCompute);
         _shader = Checked(_rd.ShaderCreateFromSpirV(spirv, "Screen-space water"));
         _pipeline = Checked(_rd.ComputePipelineCreate(_shader));
-        _tankBasis = Checked(_rd.UniformBufferCreate(48));
+        _tankBasis = Checked(_rd.UniformBufferCreate(BasisBytes + (uint)_spotLights.Length * SpotBytes));
         SetTankTransform(Transform3D.Identity);
+        UploadSpots();
         using var sampler = new RDSamplerState();
         _sampler = Checked(_rd.SamplerCreate(sampler));
         sampler.MinFilter = sampler.MagFilter = RD.SamplerFilter.Linear;
@@ -54,6 +63,7 @@ internal partial class WaterSurface : CompositorEffect
         _shimmer = shimmer;
         _waveTexture = Checked(RenderingServer.TextureGetRdTexture(_waveMask.GetRid(), false));
         _sparkleTexture = Checked(RenderingServer.TextureGetRdTexture(_sparkleMask.GetRid(), false));
+        UpdateProjectorTexture();
         sampler.RepeatU = sampler.RepeatV = RD.SamplerRepeatMode.Repeat;
         sampler.MipFilter = RD.SamplerFilter.Linear;
         sampler.UseAnisotropy = true;
@@ -71,7 +81,33 @@ internal partial class WaterSurface : CompositorEffect
             basis.Y.X, basis.Y.Y, basis.Y.Z, 0,
             basis.Z.X, basis.Z.Y, basis.Z.Z, 0
         };
-        _rd.BufferUpdate(_tankBasis, 0, 48, MemoryMarshal.AsBytes(axes));
+        _rd.BufferUpdate(_tankBasis, 0, BasisBytes, MemoryMarshal.AsBytes(axes));
+    }
+
+    internal void QueueSpotLights(Spot key, Spot fill, Texture2D? projector)
+    {
+        RenderingServer.CallOnRenderThread(Callable.From(() => {
+            _spotLights[0] = key;
+            _spotLights[1] = fill;
+            if (_keyProjector != projector) {
+                _keyProjector = projector;
+                if (_shader.IsValid) UpdateProjectorTexture();
+            }
+            if (_tankBasis.IsValid) UploadSpots();
+        }));
+    }
+
+    private void UpdateProjectorTexture()
+    {
+        ReleaseSet();
+        _projectorTexture = _keyProjector == null ? default :
+            Checked(RenderingServer.TextureGetRdTexture(_keyProjector.GetRid(), true));
+    }
+
+    private void UploadSpots()
+    {
+        var bytes = MemoryMarshal.AsBytes(_spotLights.AsSpan());
+        _rd.BufferUpdate(_tankBasis, BasisBytes, (uint)bytes.Length, bytes);
     }
 
     public override void _RenderCallback(int callbackType, RenderData data)
@@ -166,6 +202,8 @@ internal partial class WaterSurface : CompositorEffect
         Add(RD.UniformType.SamplerWithTexture,_waveSampler,_sparkleTexture);
         Add(RD.UniformType.UniformBuffer,_tankBasis);
         Add(RD.UniformType.Image,focusDepth);
+        // The shader skips this sampler when KeyLight has no projector.
+        Add(RD.UniformType.SamplerWithTexture,_linear,_projectorTexture.IsValid ? _projectorTexture : _waveTexture);
         _set = Checked(_rd.UniformSetCreate(uniforms,_shader,0));
         _color = color;
         _depth = depth;

@@ -31,6 +31,9 @@ internal sealed class TankView
     internal CameraDepthOfField DepthOfField { get; } = new();
     private readonly Camera3D _camera = new() { Projection = Camera3D.ProjectionType.Orthogonal, Size = 10.8f, Far = 64f };
     private readonly DamBreak _root;
+    private readonly SpotLight3D? _keyLight, _topFill;
+    private (WaterSurface.Spot Key, WaterSurface.Spot Fill) _lastLights;
+    private Texture2D? _lastProjector;
     private Quaternion _tankRotation = Quaternion.Identity;
     private float _yaw = 0.48f, _pitch = 0.41f;
 
@@ -38,8 +41,12 @@ internal sealed class TankView
     {
         _root = root;
         Vector3 size = ParticleSolver.Tank;
-        Light(new Vector3(-3,8,5), Colors.White, 1.1f, true);
-        Light(new Vector3(5,4,-6), new Color("83e7ff"), 0.7f, false);
+        _keyLight = root.GetNodeOrNull<SpotLight3D>("KeyLight");
+        _topFill = root.GetNodeOrNull<SpotLight3D>("TopFill");
+        var tree = root.GetTree();
+        tree.ProcessFrame += SyncSpotLights;
+        root.TreeExiting += () => tree.ProcessFrame -= SyncSpotLights;
+        SyncSpotLights();
         root.AddChild(_tank);
 
         var tick = Material("89a6ac");
@@ -105,12 +112,32 @@ internal sealed class TankView
     private static void Box(Node3D parent, Vector3 position, Vector3 size, Material material) =>
         parent.AddChild(new MeshInstance3D { Position = position,
             Mesh = new BoxMesh { Size = size, Material = material } });
-    private void Light(Vector3 from, Color color, float energy, bool shadows)
+    private static WaterSurface.Spot ReadSpot(SpotLight3D? light, bool projected = false)
     {
-        var light = new DirectionalLight3D { Position = from, LightColor = color,
-            LightEnergy = energy, ShadowEnabled = shadows, DirectionalShadowMaxDistance = 22 };
-        _root.AddChild(light);
-        light.LookAt(Vector3.Zero);
+        if (light is null || !GodotObject.IsInstanceValid(light) || !light.IsVisibleInTree() || light.LightEnergy == 0)
+            return default;
+        var transform = light.GlobalTransform;
+        var origin = transform.Origin;
+        var axis = -transform.Basis.Z.Normalized();
+        var tint = light.LightColor.SrgbToLinear();
+        var right = transform.Basis.X.Normalized();
+        float uvScale = projected ? 0.5f / Mathf.Max(0.0001f, Mathf.Tan(Mathf.DegToRad(light.SpotAngle))) : 0;
+        return new WaterSurface.Spot(
+            new Vector4(origin.X, origin.Y, origin.Z, light.SpotRange),
+            new Vector4(axis.X, axis.Y, axis.Z, Mathf.Cos(Mathf.DegToRad(light.SpotAngle))),
+            new Vector4(tint.R, tint.G, tint.B, light.LightEnergy),
+            new Vector4(light.SpotAttenuation, light.SpotAngleAttenuation, light.LightSpecular, 0),
+            new Vector4(right.X, right.Y, right.Z, uvScale));
+    }
+
+    private void SyncSpotLights()
+    {
+        var projector = GodotObject.IsInstanceValid(_keyLight) && _keyLight!.ShadowEnabled ? _keyLight.LightProjector : null;
+        var lights = (Key: ReadSpot(_keyLight, projector != null), Fill: ReadSpot(_topFill));
+        if (_lastLights == lights && _lastProjector == projector) return;
+        _lastLights = lights;
+        _lastProjector = projector;
+        Water.QueueSpotLights(lights.Key, lights.Fill, projector);
     }
     public void SetParticleColor(int channel, Vector2 range, GradientTexture1D ramp)
     {

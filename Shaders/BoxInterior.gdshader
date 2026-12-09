@@ -1,5 +1,5 @@
 shader_type spatial;
-render_mode unshaded, cull_front, fog_disabled;
+render_mode cull_front, diffuse_lambert, specular_disabled;
 
 uniform vec4 wall_color : source_color = vec4(0.680, 0.683, 0.687, 1.0);
 uniform vec4 floor_color : source_color = vec4(0.710, 0.711, 0.715, 1.0);
@@ -14,6 +14,9 @@ void vertex() {
 }
 
 void fragment() {
+    // We see the inside of the mesh. The room must receive light on that side.
+    NORMAL = faceforward(NORMAL, -VIEW, NORMAL);
+    ROUGHNESS = 1.0;
     // Exclude the face's normal axis when measuring distance to its nearest edge.
     vec3 edge_distance = 1.0 - abs(box_position) + abs(box_normal);
     float edge = min(edge_distance.x, min(edge_distance.y, edge_distance.z));

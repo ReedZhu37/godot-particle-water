@@ -7,6 +7,7 @@ using RD = Godot.RenderingDevice;
 internal enum WaterStart { Fall, Basin, Drops, WallDrops }
 
 internal readonly record struct WaterStir(Vector3 Origin, Vector3 Direction, Vector3 Acceleration);
+internal readonly record struct BodyWaterContact(BodyShape Shape, float Immersion, float Speed);
 
 internal readonly record struct ParticleGrid(int Level, int SampleCount = 0, float SampleSpacing = 0)
 {
@@ -740,6 +741,26 @@ internal sealed class ParticleSolver
         uint rows = pass is Pass.SampleBlockWater or Pass.SumBlockContacts ? (uint)_bodyProperties.Count : 1;
         _rd.ComputeListDispatch(list, (uint)((items + 63) / 64), rows, 1);
         if (pass != Pass.Draw) _rd.ComputeListAddBarrier(list);
+    }
+
+    // Read only the rigid-body buffer, asynchronously, so audio never stalls the particle solver.
+    public void ReadBodyWaterContacts(Action<BodyWaterContact[]> receive)
+    {
+        int count = _bodyProperties.Count;
+        if (count == 0) return;
+        _rd.BufferGetDataAsync(_bodies, Callable.From<byte[]>(data =>
+        {
+            var rows = MemoryMarshal.Cast<byte, float>(data);
+            var contacts = new BodyWaterContact[count];
+            for (int i = 0; i < count; i++)
+            {
+                int start = i * BodyBytes / sizeof(float);
+                var velocity = new Vector3(rows[start + 12], rows[start + 13], rows[start + 14]);
+                contacts[i] = new((BodyShape)(int)rows[start + BodyHeaderBytes / sizeof(float) + 11],
+                    rows[start + 20], velocity.Length());
+            }
+            receive(contacts);
+        }), 0, (uint)(count * BodyBytes));
     }
 
     // Full simulation snapshots for the diagnostic checks.
