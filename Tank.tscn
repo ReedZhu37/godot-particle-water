@@ -1,4 +1,4 @@
-[gd_scene load_steps=9 format=3]
+[gd_scene load_steps=13 format=3]
 
 [ext_resource type="Script" path="res://DamBreak.cs" id="1"]
 [ext_resource type="Script" path="res://LiquidProfile.cs" id="profile"]
@@ -7,6 +7,21 @@
 [ext_resource type="Resource" path="res://Profiles/syrup.tres" id="syrup"]
 [ext_resource type="Resource" path="res://Profiles/honey.tres" id="honey"]
 [ext_resource type="Shader" path="res://Shaders/pixel_display.gdshader" id="pixel_display"]
+[ext_resource type="Shader" path="res://Shaders/BoxInterior.gdshader" id="box_interior"]
+
+[sub_resource type="Environment" id="RoomEnvironment"]
+background_mode = 1
+background_color = Color(0.645, 0.649, 0.653, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.796078, 0.87451, 0.921569, 1)
+ambient_light_energy = 0.72
+
+[sub_resource type="ShaderMaterial" id="RoomMaterial"]
+shader = ExtResource("box_interior")
+
+[sub_resource type="BoxMesh" id="RoomMesh"]
+material = SubResource("RoomMaterial")
+size = Vector3(2, 2, 2)
 
 [sub_resource type="ShaderMaterial" id="PixelMaterial"]
 shader = ExtResource("pixel_display")
@@ -14,6 +29,16 @@ shader = ExtResource("pixel_display")
 [node name="Tank" type="Node3D"]
 script = ExtResource("1")
 LiquidProfiles = Array[ExtResource("profile")]([ExtResource("water"), ExtResource("light_water"), ExtResource("syrup"), ExtResource("honey")])
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("RoomEnvironment")
+
+[node name="BoxInterior" type="MeshInstance3D" parent="."]
+transform = Transform3D(26.6763, 0, -4.16826, 0, 19, 0, 4.16826, 0, 26.6763, 3.2, 8, 3.2)
+layers = 2
+cast_shadow = 0
+gi_mode = 0
+mesh = SubResource("RoomMesh")
 
 [node name="PixelDisplay" type="ColorRect" parent="."]
 material = SubResource("PixelMaterial")

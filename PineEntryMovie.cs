@@ -8,12 +8,18 @@ internal static class PineEntryMovie
     internal static async Task Capture(DamBreak scene, Func<string, Task<Image>> capture)
     {
         var camera = scene.GetViewport().GetCamera3D();
-        var water = (WaterSurface)camera.Compositor.CompositorEffects[0];
+        var water = camera.Compositor.CompositorEffects.OfType<WaterSurface>().Single();
         var original = water.Settings;
         var before = original.With(WaterSettings.EntrySheet, 0);
         var after = original.With(WaterSettings.EntrySheet, 1);
         var initialPose = camera.GlobalTransform;
         float initialSize = camera.Size;
+        uint initialCullMask = camera.CullMask;
+        var initialEnvironment = camera.Environment;
+        var captureEnvironment = (Godot.Environment)(initialEnvironment ?? camera.GetWorld3D().Environment).Duplicate();
+        // The silhouette check identifies water against a fixed, dark background.
+        captureEnvironment.BackgroundMode = Godot.Environment.BGMode.Color;
+        captureEnvironment.BackgroundColor = new Color("14212b");
         var target = new Vector3(ParticleSolver.Tank.X * 0.58f, 1.35f, ParticleSolver.Tank.Z * 0.5f);
         var oblique = new Vector3(0.12f, 0.25f, 1).Normalized();
         var above = new Vector3(0, 1, 0.035f).Normalized();
@@ -55,6 +61,8 @@ internal static class PineEntryMovie
         try
         {
             camera.Size = 3.9f;
+            camera.Environment = captureEnvironment;
+            camera.SetCullMaskValue(2, false); // Hide the room on the fixed-background silhouette captures.
             for (int step = 72; step <= 164; step++)
             {
                 scene.Advance(step - scene.StepCount);
@@ -83,6 +91,8 @@ internal static class PineEntryMovie
             earlySky?.Dispose();
             camera.GlobalTransform = initialPose;
             camera.Size = initialSize;
+            camera.Environment = initialEnvironment;
+            camera.CullMask = initialCullMask;
             SetWater(original);
         }
     }

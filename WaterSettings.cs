@@ -17,6 +17,8 @@ internal sealed class WaterSettings
     public static readonly Parameter Cohesion = Define("cohesion", 2.8f, 0f, 10f, "粒子短程内聚，越低越容易散开");
     public static readonly Parameter GlassAdhesion = Define("glass_adhesion", 8f, 0f, 15f, "玻璃壁面吸引加速度");
     public static readonly Parameter GlassDrag = Define("glass_drag", 1.6f, 0f, 10f, "沿玻璃滑动的阻尼率（每秒）");
+    internal const float GlassFrictionTrial = 1.4f;
+    public static readonly Parameter GlassFriction = Define("glass_friction", 0f, 0f, 3f, "侧壁库仑摩擦系数，0 关闭，1.4 适合清水挂壁试验");
     public static readonly Parameter SurfaceTension = Define("surface_tension", 0f, 0f, 0.25f, "CSF 表面张力除以密度（场景单位³/秒²），零使用原内聚与吸附");
     public static readonly Parameter ContactAngle = Define("contact_angle", 60f, 15f, 150f, "玻璃平衡接触角（度），用于 CSF 表面张力");
     public static readonly Parameter Damping = Define("damping", 0.09f, 0f, 3f, "水粒子整体速度衰减率（每秒）");
@@ -35,11 +37,15 @@ internal sealed class WaterSettings
     public static readonly Parameter SheetSupport = Define("sheet_support", 2.05f, 1.5f, 2.5f, "连续水片重建核半径（粒子间距倍数）", group: Category.Visual);
     public static readonly Parameter SheetContinuity = Define("sheet_continuity", 1f, 0f, 1f, "稀疏水片沿片面的光学覆盖强度", group: Category.Visual);
     public static readonly Parameter EntrySheet = Define("entry_sheet", 1f, 0f, 1f, "入水薄片与其破碎水滴的显示强度", group: Category.Visual);
+    public static readonly Parameter CrestDetail = Define("crest_detail", 1f, 0f, 1f, "运动浪尖的薄边与飞溅细滴，0 恢复原轮廓", group: Category.Visual);
     public static readonly Parameter Iso = Define("iso", 0.42f, 0.2f, 0.65f, "水面等值阈值，越高轮廓越瘦", group: Category.Visual);
     public static readonly Parameter Refraction = Define("refraction", 0.095f, 0f, 0.3f, "水面折射偏移", group: Category.Visual);
     public static readonly Parameter Absorption = Define("absorption", 1f, 0f, 4f, "水体吸收强度", group: Category.Visual);
     public static readonly Parameter Glint = Define("glint", 0.52f, 0f, 2f, "水面高光强度", group: Category.Visual);
     public static readonly Parameter SurfaceStrokes = Define("surface_strokes", 1f, 0f, 1f, "动画水面断续白纹的不透明度", group: Category.Visual);
+    internal const float DepthOfFieldPreset = 0.8f;
+    public static readonly Parameter DepthOfField = Define("depth_of_field", 0f, 0f, 1f, "相机景深强度，0 关闭，焦点在水槽中部偏下", group: Category.Visual);
+    public static readonly Parameter Pixelation = Define("pixelation", 1f, 0f, 1f, "全屏像素化后处理，0 关闭，1 开启", true, Category.Visual);
     public static readonly Parameter Resolution = Define("resolution", 3f, 1f, 3f, "初始粒子档位 1/2/3（9600/32400/76800），切换会重新开局", true, Category.Debug);
     public static readonly Parameter Solver = Define("solver", 0f, 0f, (int)WaterSolver.Wcsph, "求解器 0 PBF、1 DFSPH、2 WCSPH，切换会复位", true, Category.Debug);
     public static readonly Parameter WcSoundSpeed = Define("wc_sound_speed", 24f, 8f, 60f, "WCSPH 声速，越高越难压缩，所需子步越多", group: Category.Debug);

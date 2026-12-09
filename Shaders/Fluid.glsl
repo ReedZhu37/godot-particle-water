@@ -2,7 +2,7 @@
 #version 450
 layout(local_size_x = 64) in;
 
-struct Particle { vec4 position; vec4 velocity; };
+struct Particle { vec4 position; vec4 velocity; }; // velocity.w stores time away from glass still needed to allow pinning.
 layout(set = 0, binding = 0, std430) restrict buffer State {
     Particle particles[];
 };
@@ -18,6 +18,7 @@ layout(set = 0, binding = 8, std430) restrict buffer Grab {
     vec4 ray_origin, ray_direction, local_hit_depth;
     uvec4 picked;
     vec4 stir_origin_radius, stir_direction, stir_acceleration;
+    vec4 gravity_direction;
 };
 struct InterfaceSample { vec4 raw; vec4 normal_delta; vec4 acceleration; };
 layout(set = 0, binding = 9, std430) restrict buffer Capillarity { InterfaceSample interface_samples[]; };
@@ -26,10 +27,10 @@ struct Block {
     vec4 rows[4];              // Three transform rows, then linear velocity and half extent.
     vec4 angular_density;
     vec4 hydro;
-    vec4 contact_properties;   // Friction, restitution, material index, signed render slot.
-    vec4 collision_lo;         // Duck's local bounds, then the number of boxes. Zero for cubes.
-    vec4 collision_hi;         // Duck's local bounds, then the number of occupied buoyancy samples.
-    vec4 collision_mass;       // Bounding radius, displaced volume, inverse inertia per unit mass.
+    vec4 contact_properties;   // Friction, restitution, material index, render slot within the mesh.
+    vec4 collision_lo;         // Compound local bounds, then the number of boxes. Zero for cubes.
+    vec4 collision_hi;         // Compound local bounds, then the number of occupied buoyancy samples.
+    vec4 collision_mass;       // Bounding radius, displaced volume, inverse inertia per unit mass, BodyShape.
     CollisionBox collision_boxes[8];
 };
 layout(set = 0, binding = 10, std430) restrict buffer Blocks { Block blocks[]; };
@@ -43,13 +44,24 @@ const uint LAYERS=40u; // 6.4-unit tank at 0.16 units per buoyancy sample.
 const uint PROBE_BINS=4u*LAYERS;
 struct BlockPartial { uint bins[PROBE_BINS]; vec4 sum; vec4 moment; };
 layout(set = 0, binding = 15, std430) restrict buffer BlockPartials { BlockPartial partials[]; };
-// The textured duck mesh needs only the three transform rows.
+// Props with their own materials need only the three transform rows.
 layout(set = 0, binding = 16, std430) writeonly restrict buffer DuckInstances { vec4 duck_rows[]; };
+layout(set = 0, binding = 18, std430) writeonly restrict buffer SwimRingInstances { vec4 ring_rows[]; };
+layout(set = 0, binding = 19, std430) writeonly restrict buffer PufferfishInstances { vec4 puffer_rows[]; };
+layout(set = 0, binding = 20, std430) writeonly restrict buffer StarfishInstances { vec4 starfish_rows[]; };
+layout(set = 0, binding = 21, std430) writeonly restrict buffer CoralInstances { vec4 coral_rows[]; };
+layout(set = 0, binding = 22, std430) writeonly restrict buffer SailboatInstances { vec4 sailboat_rows[]; };
+// Matches the BodyShape enum.
+const int SWIM_RING = 2;
+const int PUFFERFISH = 3;
+const int STARFISH = 4;
+const int CORAL = 5;
+const int SAILBOAT = 6;
 layout(push_constant, std430) uniform Parameters {
     uvec4 grid_count;    // grid dimensions and number of particles
     vec4 extent_radius;  // tank dimensions and particle collision radius
     vec4 kernel;         // support radius, inverse rest density, dt, lattice spacing
-    uvec4 operation;     // pass, live blocks, workgroups per block, reserved
+    uvec4 operation;     // pass, live blocks, workgroups per block, glass friction (float bits)
     vec4 flow;           // XSPH blend, cohesion acceleration, glass adhesion, glass drag
     vec4 dynamics;       // gravity, per-step velocity retention, artificial pressure, relaxation
     vec4 block_drag;     // linear, quadratic and angular water resistance, WCSPH sound speed squared
@@ -81,8 +93,10 @@ vec3 in_tank(vec3 p) {
     return clamp(p, radius, params.extent_radius.xyz - radius);
 }
 
+vec3 gravity() { return gravity_direction.xyz * params.dynamics.x; }
+
 vec3 glass_velocity(vec3 p, vec3 v, float dt) {
-    // Fixed planar glass. The upper Y bound is a solver limit, not a pane.
+    // Glass planes in tank coordinates. The upper Y bound is a solver limit, not a pane.
     vec3 lo=1.0-smoothstep(vec3(params.extent_radius.w),vec3(params.kernel.x),p);
     vec3 hi=1.0-smoothstep(vec3(params.extent_radius.w),vec3(params.kernel.x),params.extent_radius.xyz-p);
     hi.y=0.0;
@@ -93,7 +107,7 @@ vec3 glass_velocity(vec3 p, vec3 v, float dt) {
 }
 
 vec3 forced_velocity(vec3 p, vec3 v, float dt) {
-    vec3 acceleration = vec3(0,-params.dynamics.x,0);
+    vec3 acceleration = gravity();
     if (stir_origin_radius.w > 0.0) {
         vec3 offset = p - stir_origin_radius.xyz;
         vec3 radial = offset - max(0.0, dot(offset, stir_direction.xyz)) * stir_direction.xyz;
@@ -108,13 +122,13 @@ mat3 cube_basis(uint id) { return transpose(mat3(blocks[id].rows[0].xyz,blocks[i
 vec3 box_extent(mat3 basis,vec3 half_size) {
     return abs(basis[0])*half_size.x + abs(basis[1])*half_size.y + abs(basis[2])*half_size.z;
 }
-bool is_duck(uint id) { return blocks[id].collision_lo.w > 0.0; }
+bool has_compound(uint id) { return blocks[id].collision_lo.w > 0.0; }
 int box_count(uint id) { return max(1,int(blocks[id].collision_lo.w)); }
-vec3 box_center(uint id,int box) { return is_duck(id) ? blocks[id].collision_boxes[box].center.xyz : vec3(0); }
-vec3 box_half(uint id,int box) { return is_duck(id) ? blocks[id].collision_boxes[box].half_size.xyz : vec3(blocks[id].rows[3].w); }
+vec3 box_center(uint id,int box) { return has_compound(id) ? blocks[id].collision_boxes[box].center.xyz : vec3(0); }
+vec3 box_half(uint id,int box) { return has_compound(id) ? blocks[id].collision_boxes[box].half_size.xyz : vec3(blocks[id].rows[3].w); }
 
 void body_bounds(uint id,mat3 basis,out vec3 lo,out vec3 hi) {
-    if (!is_duck(id)) {
+    if (!has_compound(id)) {
         float h=blocks[id].rows[3].w;
         hi=(abs(basis[0])+abs(basis[1])+abs(basis[2]))*h;
         lo=-hi;
@@ -129,15 +143,15 @@ void body_bounds(uint id,mat3 basis,out vec3 lo,out vec3 hi) {
 
 float body_volume(uint id) {
     float edge=2.0*blocks[id].rows[3].w;
-    return is_duck(id) ? blocks[id].collision_mass.y : edge*edge*edge;
+    return has_compound(id) ? blocks[id].collision_mass.y : edge*edge*edge;
 }
 
 float inverse_inertia(uint id) {
     float h=blocks[id].rows[3].w;
-    return is_duck(id) ? blocks[id].collision_mass.z : 1.5/(h*h);
+    return has_compound(id) ? blocks[id].collision_mass.z : 1.5/(h*h);
 }
 
-bool duck_contains(uint id,vec3 point,float radius) {
+bool compound_contains(uint id,vec3 point,float radius) {
     for (int box=0;box<box_count(id);++box) {
         vec3 distance=abs(point-box_center(id,box))-box_half(id,box);
         vec3 outside=max(distance,vec3(0));
@@ -342,10 +356,10 @@ void move_cube(uint id,uint lane) {
     collect_block_water(id,lane);
     // 4x4x4 equal-volume samples integrate displaced volume and its moment about the centre of mass.
     vec3 sample_index=vec3(lane%4u,(lane/4u)%4u,lane/16u);
-    bool duck=is_duck(id);
-    vec3 local=duck ? mix(blocks[id].collision_lo.xyz,blocks[id].collision_hi.xyz,(sample_index+0.5)*0.25)
-                    : (sample_index-1.5)*(0.5*h);
-    bool occupied=!duck || duck_contains(id,local,0.0);
+    bool compound=has_compound(id);
+    vec3 local=compound ? mix(blocks[id].collision_lo.xyz,blocks[id].collision_hi.xyz,(sample_index+0.5)*0.25)
+                        : (sample_index-1.5)*(0.5*h);
+    bool occupied=!compound || compound_contains(id,local,0.0);
     vec3 arm=basis*local;
     vec3 point=c+arm;
     vec2 probe_lo=probe_xz(0u,probe_center,extent), probe_hi=probe_xz(3u,probe_center,extent);
@@ -354,13 +368,13 @@ void move_cube(uint id,uint lane) {
     float wet=occupied && level>0.0 ? clamp(0.5+(level-point.y)/(0.5*extent.y),0.0,1.0) : 0.0;
     vec3 flow=water_motion[0].xyz/max(water_motion[0].w,1.0);
     vec3 slip=flow-v-cross(omega,arm);
-    vec3 acceleration=wet/density*(vec3(0,params.dynamics.x,0)+(params.block_drag.x+params.block_drag.y*length(slip))*slip);
+    vec3 acceleration=wet/density*(-gravity()+(params.block_drag.x+params.block_drag.y*length(slip))*slip);
     reduce_load(lane,vec4(acceleration,wet),vec4(cross(arm,acceleration),level));
     if (lane==0u) {
-        float samples=duck ? blocks[id].collision_hi.w : 64.0;
+        float samples=compound ? blocks[id].collision_hi.w : 64.0;
         float inv_inertia=inverse_inertia(id);
         float fraction=forces[0].w/samples;
-        v+=dt*(vec3(0,-params.dynamics.x,0)+forces[0].xyz/samples);
+        v+=dt*(gravity()+forces[0].xyz/samples);
         omega+=dt*inv_inertia*moments[0].xyz/samples;
         if (picked.x == id) pull_grab(c,basis,inv_inertia,density,dt,v,omega);
         omega*=exp(-dt*(0.04+params.block_drag.z*fraction));
@@ -434,8 +448,8 @@ float translation_room(vec3 c,vec3 lo,vec3 hi,vec3 dir) {
 
 bool resolve_pair(uint i,uint j) {
     vec3 ca=cube_center(i),cb=cube_center(j);
-    float radius_a=is_duck(i) ? blocks[i].collision_mass.x : 1.733*blocks[i].rows[3].w;
-    float radius_b=is_duck(j) ? blocks[j].collision_mass.x : 1.733*blocks[j].rows[3].w;
+    float radius_a=has_compound(i) ? blocks[i].collision_mass.x : 1.733*blocks[i].rows[3].w;
+    float radius_b=has_compound(j) ? blocks[j].collision_mass.x : 1.733*blocks[j].rows[3].w;
     if(distance(ca,cb)>radius_a+radius_b+0.0003) return false;
     mat3 a=cube_basis(i),b=cube_basis(j);
     vec3 n, contact_a, contact_b, ha, hb;
@@ -541,14 +555,14 @@ vec3 exit_face(vec3 p,vec3 c,vec3 n,float distance,out bool ok) {
     return q-p;
 }
 
-vec3 duck_separation(uint id,vec3 p,vec3 c,float radius) {
+vec3 compound_separation(uint id,vec3 p,vec3 c,float radius) {
     float reach=blocks[id].collision_mass.x+radius;
     if (dot(p-c,p-c)>reach*reach) return vec3(0);
     mat3 basis=cube_basis(id), inverse_basis=transpose(basis);
     vec3 local=inverse_basis*(p-c);
     if (any(lessThan(local,blocks[id].collision_lo.xyz-radius)) ||
         any(greaterThan(local,blocks[id].collision_hi.xyz+radius))) return vec3(0);
-    if (!duck_contains(id,local,radius)) return vec3(0);
+    if (!compound_contains(id,local,radius)) return vec3(0);
 
     float skin=radius+1e-5, shortest=1e10;
     vec3 best=vec3(0), lo=vec3(radius), hi=params.extent_radius.xyz-lo;
@@ -560,7 +574,7 @@ vec3 duck_separation(uint id,vec3 p,vec3 c,float radius) {
         vec3 shift=offset*(skin*inversesqrt(d2)-1.0), q=p+basis*shift;
         float length_sq=dot(shift,shift);
         if (length_sq<shortest && all(greaterThanEqual(q,lo)) && all(lessThanEqual(q,hi)) &&
-            !duck_contains(id,local+shift,radius)) {
+            !compound_contains(id,local+shift,radius)) {
             shortest=length_sq;
             best=q-p;
         }
@@ -576,7 +590,7 @@ vec3 duck_separation(uint id,vec3 p,vec3 c,float radius) {
             bool ok;
             vec3 shift=exit_face(p,c+basis*center,float(side)*basis[axis],half_size[axis]+skin,ok);
             float length_sq=dot(shift,shift);
-            if (ok && length_sq<shortest && !duck_contains(id,local+inverse_basis*shift,radius)) {
+            if (ok && length_sq<shortest && !compound_contains(id,local+inverse_basis*shift,radius)) {
                 shortest=length_sq;
                 best=shift;
             }
@@ -589,7 +603,7 @@ vec3 body_separation(uint id,vec3 p) {
     float h=blocks[id].rows[3].w,radius=params.extent_radius.w;
     if (h==0.0) return vec3(0);
     vec3 c=cube_center(id);
-    if (is_duck(id)) return duck_separation(id,p,c,radius);
+    if (has_compound(id)) return compound_separation(id,p,c,radius);
     if (any(greaterThan(abs(p-c),vec3(1.733*h+radius)))) return vec3(0);
     mat3 basis=cube_basis(id);
     vec3 local=transpose(basis)*(p-c);
@@ -822,7 +836,7 @@ void advance_entry(uint i, vec3 p, vec3 fluid_v) {
     if (s.position_age.w>0.0) {
         vec3 v=s.velocity_level.xyz;
         v*=exp(-0.65*dt);
-        v.y-=params.dynamics.x*dt;
+        v+=gravity()*dt;
         vec3 q=s.position_age.xyz+v*dt;
         float age=s.position_age.w+dt;
         bool returned=v.y<0.0 && q.y<=s.velocity_level.w;
@@ -842,7 +856,7 @@ void advance_entry(uint i, vec3 p, vec3 fluid_v) {
         return;
     }
     for (uint id=0u; id<params.operation.y; ++id) {
-        if (is_duck(id)) continue;
+        if (has_compound(id)) continue;
         vec4 hydro=blocks[id].hydro;
         float h=blocks[id].rows[3].w;
         vec3 arm=p-cube_center(id);
@@ -872,9 +886,74 @@ void advance_entry(uint i, vec3 p, vec3 fluid_v) {
     }
 }
 
+// Explicit Coulomb projection inspired by Probst & Teschner (2024), Sec. 3.3.
+// Estimate the normal impulse from the motion suppressed by the pane during the step.
+vec3 project_glass_friction(uint i, vec3 start, vec3 end, float coefficient, float dt, inout float drain_time) {
+    float radius=params.extent_radius.w;
+    float tolerance=0.02*params.kernel.w;
+    const float rest_speed=0.17;
+    const float drain_recovery_time=0.75;
+    bool in_bulk=correction[i].w>=0.60;
+    // Fluid leaving a sheet or the main body needs time to separate into a droplet.
+    if (in_bulk) drain_time=drain_recovery_time;
+    vec2 gaps=min(end.xz,params.extent_radius.xz-end.xz);
+    if (all(greaterThan(gaps,vec2(params.kernel.x)))) {
+        if (!in_bulk) drain_time=max(0.0,drain_time-dt);
+        return end;
+    }
+    vec3 travel=end-start;
+    // Moving water or a sheet must separate from the pane before it can pin again.
+    // A short interval outside its reach avoids re-pinning after a shallow rebound.
+    if (length(travel)>rest_speed*dt) drain_time=drain_recovery_time;
+    if (all(greaterThan(gaps,vec2(radius+tolerance)))) return end;
+
+    vec3 free_velocity=canonical[i].velocity.xyz;
+    if (params.operation.x==COMMIT) {
+        free_velocity=forced_velocity(start,particles[i].velocity.xyz,dt);
+        if (params.capillary.x>0.0) free_velocity+=dt*interface_samples[i].acceleration.xyz;
+    }
+    vec3 slide=travel;
+    for (int axis=0; axis<=2; axis+=2) {
+        float side=end[axis]>0.5*params.extent_radius[axis] ? 1.0 : -1.0;
+        float gap=min(end[axis],params.extent_radius[axis]-end[axis]);
+        if (gap>radius+tolerance || side*travel[axis]<-1e-5*params.kernel.w) continue;
+
+        float normal_travel=max(0.0,side*(dt*free_velocity[axis]-travel[axis]));
+        vec3 tangent=slide;
+        tangent[axis]=0.0;
+        float tangential_travel=length(tangent);
+        float start_gap=min(start[axis],params.extent_radius[axis]-start[axis]);
+        if (normal_travel>rest_speed*dt) drain_time=drain_recovery_time;
+        bool can_pin=drain_time<=0.0 && start_gap<=radius+tolerance;
+        // Use weaker sliding friction for moving water along the wetted pane.
+        float friction=coefficient*(can_pin ? 1.0 : 0.20);
+        float fraction=min(1.0,friction*normal_travel/max(tangential_travel,1e-8));
+        slide-=fraction*tangent;
+    }
+    return end+(slide-travel);
+}
+
 void commit_particle(uint i, vec3 p) {
     float dt=params.kernel.z;
-    vec3 v=(p-particles[i].position.xyz)/dt;
+    vec3 start=particles[i].position.xyz;
+    float coefficient=uintBitsToFloat(params.operation.w);
+    float drain_time=0.0;
+    if (coefficient>0.0) {
+        drain_time=particles[i].velocity.w;
+        vec3 candidate=project_glass_friction(i,start,p,coefficient,dt,drain_time);
+        if (any(notEqual(candidate,p))) {
+            bool clear=true;
+            for (uint id=0; id<params.operation.y; ++id) {
+                uint slot=id*params.grid_count.w+i;
+                if (any(notEqual(contacts[slot].xyz,vec3(0))) || any(notEqual(body_separation(id,candidate),vec3(0)))) {
+                    clear=false;
+                    break;
+                }
+            }
+            if (clear) p=candidate;
+        }
+    }
+    vec3 v=(p-start)/dt;
     for (uint id=0; id<params.operation.y; ++id) {
         // A trapped particle can need a large geometric correction. Limit the kinetic kick.
         uint slot=id*params.grid_count.w+i;
@@ -885,7 +964,7 @@ void commit_particle(uint i, vec3 p) {
         contacts[slot].xyz=impulse;
     }
     if (params.operation.y>0u) advance_entry(i,p,v);
-    particles[i].velocity=vec4(v*params.dynamics.y,0);
+    particles[i].velocity=vec4(v*params.dynamics.y,drain_time);
     particles[i].position=vec4(p,1);
 }
 
@@ -1054,12 +1133,23 @@ void main() {
     if (pass == COLLIDE_BLOCKS) { if (i==0u) collide_blocks(); return; }
     if (pass == DRAW_BLOCKS) {
         if (i<body_count) {
-            int slot = int(blocks[i].contact_properties.w);
-            if (slot < 0) {
-                uint base = 3u*uint(-1-slot);
-                for (uint r=0; r<3; ++r) duck_rows[base+r] = blocks[i].rows[r];
+            uint slot = uint(blocks[i].contact_properties.w);
+            if (has_compound(i)) {
+                uint base = 3u*slot;
+                int shape = int(blocks[i].collision_mass.w);
+                for (uint r=0; r<3; ++r) {
+                    vec4 row=blocks[i].rows[r];
+                    switch (shape) {
+                        case SWIM_RING: ring_rows[base+r]=row; break;
+                        case PUFFERFISH: puffer_rows[base+r]=row; break;
+                        case STARFISH: starfish_rows[base+r]=row; break;
+                        case CORAL: coral_rows[base+r]=row; break;
+                        case SAILBOAT: sailboat_rows[base+r]=row; break;
+                        default: duck_rows[base+r]=row; break;
+                    }
+                }
             } else {
-                uint base = 4u*uint(slot);
+                uint base = 4u*slot;
                 for (uint r=0; r<3; ++r) render_rows[base+r] = blocks[i].rows[r];
                 render_rows[base+3] = vec4(blocks[i].rows[3].xyz,blocks[i].contact_properties.z);
             }
@@ -1079,7 +1169,7 @@ void main() {
         return;
     }
     if (pass==COPY_VELOCITY) {
-        particles[i].velocity=canonical[i].velocity;
+        particles[i].velocity.xyz=canonical[i].velocity.xyz;
         return;
     }
     if (pass==ADVECT) {
@@ -1133,6 +1223,6 @@ void main() {
         rows[4u*id] = vec4(1,0,0,p.x);
         rows[4u*id+1u] = vec4(0,1,0,p.y);
         rows[4u*id+2u] = vec4(0,0,1,p.z);
-        rows[4u*id+3u] = vec4(length(v), v.y, correction[i].w, 0);
+        rows[4u*id+3u] = vec4(length(v), dot(v,-gravity_direction.xyz), correction[i].w, 0);
     }
 }

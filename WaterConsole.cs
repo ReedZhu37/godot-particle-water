@@ -10,10 +10,21 @@ internal partial class WaterConsole : Node
     private DamBreak _scene=null!;
     private static WaterSettings Settings => DamBreak.SessionSettings;
     internal bool IsOpen => _limbo != null && _limbo.Call("is_open").AsBool();
-    internal void Open() => _limbo.Call("open_console");
+    internal event Action<string>? LinePrinted;
+    internal event Action? OutputCleared;
+
+    internal void Execute(string command)
+    {
+        if (_limbo.Get("enabled").AsBool()) _limbo.Call("execute_command", command);
+        else LinePrinted?.Invoke("当前构建已禁用命令控制台。");
+    }
+    internal string[] History() => _limbo.Call("get_command_history").AsStringArray();
+    internal string[] Completions(string text) => _limbo.Call("get_completions", text).AsStringArray();
+    private void OnLinePrinted(string text) => LinePrinted?.Invoke(text);
+    private void OnOutputCleared() => OutputCleared?.Invoke();
     private void OnConsoleToggled(bool open)
     {
-        if (open) _scene.CancelInteraction();
+        if (open) _scene.InteractionControlsOpened();
     }
 
     private static readonly (string Command, string Method, string Description)[] Commands = {
@@ -30,12 +41,18 @@ internal partial class WaterConsole : Node
         ("water physics list", nameof(PhysicsList), "查看液体和方块物性"),
         ("water physics get", nameof(PhysicsGet), "查询物性参数"),
         ("water physics set", nameof(PhysicsSet), "设置物性参数，值可用 default"),
-        ("water scene", nameof(ChangeScene), "切换 fall 落水、basin 静水、drops 双滴，或 reset 重置当前场景"),
+        ("water scene", nameof(ChangeScene), "切换 fall 落水、basin 静水、drops 双滴、wall 挂壁试验，或 reset 重置"),
         ("water interact", nameof(InteractionHelp), "交互：搅水、加水和放置物体"),
         ("water interact stir", nameof(Stir), "关闭控制台并切换搅水工具"),
         ("water interact add", nameof(AddWater), "关闭控制台并切换水团放置工具"),
+        ("water interact stream", nameof(WaterEmitter), "开启或关闭持续加水工具。开启后在水槽内按住左键注水，松开停止"),
         ("water interact place", nameof(PlaceBlock), "关闭控制台并切换方块放置工具"),
         ("water interact duck", nameof(PlaceDuck), "关闭控制台并切换橡胶鸭放置工具"),
+        ("water interact ring", nameof(PlaceSwimRing), "关闭控制台并切换游泳圈放置工具"),
+        ("water interact puffer", nameof(PlacePufferfish), "关闭控制台并切换河豚放置工具"),
+        ("water interact starfish", nameof(PlaceStarfish), "关闭控制台并切换海星放置工具"),
+        ("water interact coral", nameof(PlaceCoral), "关闭控制台并切换珊瑚放置工具"),
+        ("water interact sailboat", nameof(PlaceSailboat), "关闭控制台并切换小帆船放置工具"),
         ("water interact throw", nameof(ThrowBlock), "投掷 foam、pine 或 steel 方块"),
         ("water debug", nameof(DebugHelp), "调试：播放控制、统计与求解参数"),
         ("water debug play", nameof(Play), "继续模拟"),
@@ -72,6 +89,8 @@ internal partial class WaterConsole : Node
         _scene=GetParent<DamBreak>();
         _limbo=GetNode("/root/LimboConsole");
         _limbo.Connect("toggled", new Callable(this,nameof(OnConsoleToggled)));
+        _limbo.Connect("line_printed", new Callable(this,nameof(OnLinePrinted)));
+        _limbo.Connect("output_cleared", new Callable(this,nameof(OnOutputCleared)));
         foreach(var (command,method,description) in Commands)
             _limbo.Call("register_command",new Callable(this,method),command,description);
         foreach(var (alias,command) in Aliases) _limbo.Call("add_alias",alias,command);
@@ -89,7 +108,7 @@ internal partial class WaterConsole : Node
         var profiles=_scene.Profiles.Select(p=>p.Id).ToArray();
         Complete("water physics profile",profiles);
         Complete("water preset",profiles.Concat(new[]{"light","original"}).ToArray());
-        Complete("water scene","fall","basin","drops","reset");
+        Complete("water scene","fall","basin","drops","wall","reset");
         Complete("water visual view","surface","particles");
         Complete("water visual compare","on","off");
         Complete("water visual color",ParticleColors);
@@ -106,6 +125,8 @@ internal partial class WaterConsole : Node
     {
         if (!IsInstanceValid(_limbo)) return;
         _limbo.Disconnect("toggled",new Callable(this,nameof(OnConsoleToggled)));
+        _limbo.Disconnect("line_printed",new Callable(this,nameof(OnLinePrinted)));
+        _limbo.Disconnect("output_cleared",new Callable(this,nameof(OnOutputCleared)));
         foreach(var (alias,_) in Aliases) _limbo.Call("remove_alias",alias);
         foreach(var entry in Commands) _limbo.Call("unregister_command",entry.Command);
     }
@@ -226,8 +247,9 @@ internal partial class WaterConsole : Node
             case "fall": _scene.ResetWater(WaterStart.Fall); break;
             case "basin": _scene.ResetWater(WaterStart.Basin); break;
             case "drops": _scene.ResetWater(WaterStart.Drops); break;
+            case "wall": _scene.ResetWater(WaterStart.WallDrops); break;
             case "reset": _scene.ResetCurrent(); break;
-            case "": Info("water scene fall | basin | drops | reset"); break;
+            case "": Info("water scene fall | basin | drops | wall | reset"); break;
             default: Error("可选场景为 fall、basin 和 drops。输入 reset 重置当前场景。"); break;
         }
     }
@@ -273,9 +295,18 @@ internal partial class WaterConsole : Node
 
     private void Stir() { Close(); _scene.ToggleStir(); }
     private void AddWater() { Close(); _scene.ToggleWaterPlacement(); }
+    private void WaterEmitter() { Close(); _scene.ToggleWaterEmitter(); }
     private void PlaceBlock() { Close(); _scene.TogglePlacement(); }
     private void PlaceDuck() { Close(); _scene.ToggleDuckPlacement(); }
-    private void Close() => _limbo.Call("close_console");
+    private void PlaceSwimRing() { Close(); _scene.ToggleSwimRingPlacement(); }
+    private void PlacePufferfish() { Close(); _scene.TogglePufferfishPlacement(); }
+    private void PlaceStarfish() { Close(); _scene.ToggleStarfishPlacement(); }
+    private void PlaceCoral() { Close(); _scene.ToggleCoralPlacement(); }
+    private void PlaceSailboat() { Close(); _scene.ToggleSailboatPlacement(); }
+    private void Close()
+    {
+        if (IsOpen) _limbo.Call("close_console");
+    }
 
     private void ThrowBlock(string material)
     {

@@ -1,0 +1,13 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://ci3o63w6s6kl3"
+path="res://.godot/imported/TankGlass.glsl-a7ebc11b5c82e725bef69d7777bfea18.res"
+
+[deps]
+
+source_file="res://Shaders/TankGlass.glsl"
+dest_files=["res://.godot/imported/TankGlass.glsl-a7ebc11b5c82e725bef69d7777bfea18.res"]
+
+[params]

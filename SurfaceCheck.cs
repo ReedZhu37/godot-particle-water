@@ -6,13 +6,236 @@ using System.Threading.Tasks;
 
 internal static class SurfaceCheck
 {
+    internal static async Task CheckTankRotation(DamBreak scene)
+    {
+        var viewport = scene.GetViewport();
+        var camera = viewport.GetCamera3D();
+        var cameraPose = camera.GlobalTransform;
+        var tank = scene.GetNode<Node3D>("TankFrame");
+        var center = ParticleSolver.Tank * 0.5f;
+        var initial = await scene.ReadParticles();
+        var screenCenter = camera.UnprojectPosition(center);
+        var glass = camera.Compositor.CompositorEffects.OfType<TankGlass>().Last();
+        string? frames = OS.GetCmdlineUserArgs().FirstOrDefault(s => s.StartsWith("--surface-frames="))?.Split('=', 2)[1];
+
+        void KeyPress(Key key) {
+            using var ev = new InputEventKey { Pressed = true, Keycode = key };
+            viewport.PushInput(ev, true);
+        }
+        void Pointer(Vector2 pixel, bool pressed) {
+            using var ev = new InputEventMouseButton { Position = pixel, Pressed = pressed,
+                ButtonIndex = MouseButton.Left, ButtonMask = pressed ? MouseButtonMask.Left : 0 };
+            viewport.PushInput(ev, true);
+        }
+        void Drag(Vector2 delta, bool spin = false) {
+            Pointer(screenCenter, true);
+            using var ev = new InputEventMouseMotion { Position = screenCenter + delta, Relative = delta,
+                ButtonMask = MouseButtonMask.Left, ShiftPressed = spin };
+            viewport.PushInput(ev, true);
+            Pointer(ev.Position, false);
+        }
+        async Task<Image> Shot() {
+            await scene.ToSignal(scene.GetTree(), SceneTree.SignalName.ProcessFrame);
+            RenderingServer.ForceDraw(false);
+            return viewport.GetTexture().GetImage();
+        }
+        Vector2I At(Image image, Vector3 point) =>
+            (Vector2I)(camera.UnprojectPosition(point) / viewport.GetVisibleRect().Size * image.GetSize()).Round();
+
+        using var glazed = await Shot();
+        glass.Enabled = false;
+        using var clear = await Shot();
+        glass.Enabled = true;
+        scene.SetWaterDisplay(false);
+        using var glazedBeads = await Shot();
+        glass.Enabled = false;
+        using var clearBeads = await Shot();
+        glass.Enabled = true;
+        scene.SetWaterDisplay(true);
+        var rim = At(glazed, new Vector3(center.X, ParticleSolver.Tank.Y, ParticleSolver.Tank.Z + 0.07f));
+        var opening = At(glazed, new Vector3(0.5f, 1f, 0.5f) * ParticleSolver.Tank);
+        float surfaceGlass = Difference(glazed, clear, rim, 2);
+        float particleGlass = Difference(glazedBeads, clearBeads, rim, 2);
+        float openTop = Difference(glazed, clear, opening, 2);
+        if (surfaceGlass < 0.08f || particleGlass < 0.08f || openTop > 0.005f)
+            throw new InvalidOperationException($"玻璃渲染异常 surface={surfaceGlass:F3} particles={particleGlass:F3} opening={openTop:F3}");
+        GD.Print($"TANK_GLASS_OK surface={surfaceGlass:F3} particles={particleGlass:F3} opening={openTop:F3}");
+        await DebugMenuCheck.Click(scene, "DebugHome");
+        await DebugMenuCheck.Click(scene, "WaterInteractionPage");
+        await DebugMenuCheck.Click(scene, "RotateTank");
+        Drag(new Vector2(90, 0), spin: true);
+        if (tank.Basis.IsEqualApprox(Basis.Identity) || !tank.Basis.Y.IsEqualApprox(Vector3.Up))
+            throw new InvalidOperationException("Shift 拖动未使玻璃缸绕竖轴转动");
+        Drag(new Vector2(110, 0));
+        var tilted = tank.GlobalTransform;
+        var down = tilted.Basis.Inverse() * Vector3.Down;
+        var downhill = new Vector3(down.X, 0, down.Z);
+        if (downhill.Length() < 0.5f || !(tilted * center).IsEqualApprox(center) ||
+            !camera.GlobalTransform.IsEqualApprox(cameraPose) || !initial.SequenceEqual(await scene.ReadParticles()))
+            throw new InvalidOperationException("倾斜没有保持旋转中心、相机和暂停时的局部粒子状态");
+
+        using var wet = await Shot();
+        var effect = camera.Compositor.CompositorEffects.OfType<WaterSurface>().Single();
+        effect.Enabled = false;
+        using var dry = await Shot();
+        effect.Enabled = true;
+        var waterCenter = camera.UnprojectPosition(tilted * new Vector3(2.75f, 4.22f, 3.2f));
+        var waterPixel = (Vector2I)(waterCenter / viewport.GetVisibleRect().Size * wet.GetSize()).Round();
+        if (Difference(wet, dry, waterPixel) < 0.06f)
+            throw new InvalidOperationException("连续水面未跟随玻璃缸旋转");
+
+        KeyPress(Key.Escape);
+        KeyPress(Key.B);
+        var placementPixel = camera.UnprojectPosition(tilted * new Vector3(1.4f, 5.6f, 1.4f));
+        Pointer(placementPixel, true);
+        Pointer(placementPixel, false);
+        var placed = await scene.ReadCube();
+        var blockCenter = new Vector3(placed[3], placed[7], placed[11]);
+        if (placed[15] <= 0 || camera.UnprojectPosition(tilted * blockCenter).DistanceTo(placementPixel) > 1f)
+            throw new InvalidOperationException("旋转后方块未沿鼠标射线放置");
+
+        scene.PlaceCube(new Vector3(5.6f, 5.6f, 5.6f));
+        scene.SingleStep();
+        var falling = await scene.ReadParticles();
+        var cube = await scene.ReadCube();
+        var blockVelocity = new Vector3(cube[12], cube[13], cube[14]);
+        float vx = falling.Where((_, i) => i % 8 == 4).Average();
+        float vz = falling.Where((_, i) => i % 8 == 6).Average();
+        if (downhill.Dot(new Vector3(vx, 0, vz)) < 0.02f || downhill.Dot(blockVelocity) < 0.02f)
+            throw new InvalidOperationException("倾斜后水和方块未沿下坡方向运动");
+
+        await DebugMenuCheck.Click(scene, "DebugHome");
+        await DebugMenuCheck.Click(scene, "WaterInteractionPage");
+        await DebugMenuCheck.Click(scene, "ResetTankRotation");
+        if (!tank.Transform.IsEqualApprox(Transform3D.Identity) || scene.StepCount != 1 ||
+            !falling.SequenceEqual(await scene.ReadParticles()))
+            throw new InvalidOperationException("摆正玻璃缸改变了模拟进度或未恢复角度");
+        scene.CancelInteraction();
+        KeyPress(Key.Escape);
+        KeyPress(Key.Escape);
+        KeyPress(Key.F);
+        Drag(new Vector2(1500, 0));
+        float tilt = Mathf.RadToDeg(Vector3.Up.AngleTo(tank.Basis.Y));
+        if (!Mathf.IsEqualApprox(tilt, 75f)) throw new InvalidOperationException($"倾斜范围错误 {tilt:F2}°");
+        KeyPress(Key.R);
+        if (!tank.Transform.IsEqualApprox(Transform3D.Identity) || !initial.SequenceEqual(await scene.ReadParticles()))
+            throw new InvalidOperationException("场景重置未恢复玻璃缸及水体初态");
+        GD.Print("TANK_ROTATION_OK menu/shortcut/spin/tilt/pivot/surface/placement/gravity/reset");
+
+        camera.LookAtFromPosition(center + new Vector3(0.1f, -1f, 0.28f).Normalized() * 11f, center);
+        camera.ForceUpdateTransform();
+        using var wetBase = await Shot();
+        effect.Enabled = false;
+        using var dryBase = await Shot();
+        glass.Enabled = false;
+        using var background = await Shot();
+        glass.Enabled = effect.Enabled = true;
+        float baseGlass = Difference(dryBase, background, At(dryBase, new Vector3(center.X, 0, center.Z)), 2);
+        float throughBase = Difference(wetBase, dryBase, At(wetBase, new Vector3(2.75f, 4.22f, 3.2f)), 2);
+        camera.GlobalTransform = cameraPose;
+        camera.ForceUpdateTransform();
+        if (baseGlass < 0.005f || throughBase < 0.06f)
+            throw new InvalidOperationException($"缸底玻璃异常 glass={baseGlass:F3} water_through_base={throughBase:F3}");
+        GD.Print($"TANK_GLASS_BASE_OK glass={baseGlass:F3} water_through_base={throughBase:F3}");
+        if (frames != null) await CaptureGlass(scene, camera, effect, Shot, frames);
+    }
+
+    private static async Task CaptureGlass(DamBreak scene, Camera3D camera, WaterSurface water,
+        Func<Task<Image>> shot, string frames)
+    {
+        Directory.CreateDirectory(frames);
+        var layers = scene.GetChildren().OfType<CanvasLayer>().Where(layer => layer.Visible).ToArray();
+        var initialPose = camera.GlobalTransform;
+        float initialSize = camera.Size;
+        var settings = water.Settings;
+        var center = ParticleSolver.Tank * 0.5f;
+        using var checkerImage = Image.CreateEmpty(32, 20, false, Image.Format.Rgb8);
+        var dark = new Color("3b403f");
+        var light = new Color("494b49");
+        for (int y = 0; y < checkerImage.GetHeight(); y++)
+        for (int x = 0; x < checkerImage.GetWidth(); x++)
+            checkerImage.SetPixel(x, y, (x + y) % 2 == 0 ? dark : light);
+        var checkerMesh = new QuadMesh {
+            Material = new StandardMaterial3D {
+                ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+                AlbedoTexture = ImageTexture.CreateFromImage(checkerImage),
+                TextureFilter = BaseMaterial3D.TextureFilterEnum.Nearest
+            }
+        };
+        var checker = new MeshInstance3D { Mesh = checkerMesh, Visible = false,
+            Position = new Vector3(0f, 0f, -24f), CastShadow = GeometryInstance3D.ShadowCastingSetting.Off };
+        camera.AddChild(checker);
+        (string Name, Vector3 View, float Size)[] views = {
+            ("front", new Vector3(0.08f, 0.22f, 1f), initialSize),
+            ("three-quarter", new Vector3(0.50f, 0.43f, 1f), initialSize),
+            ("reference", new Vector3(-0.795f, 1.55f, 1f), initialSize * 1.12f),
+            ("high", new Vector3(-0.70f, 1.65f, 1f), initialSize * 1.15f),
+            ("underside", new Vector3(0.35f, -1f, 0.5f), initialSize * 1.15f)
+        };
+
+        async Task Gallery(string state)
+        {
+            foreach (var (name, view, size) in views)
+            {
+                camera.LookAtFromPosition(center + view.Normalized() * 11f, center);
+                if (name == "reference") camera.RotateObjectLocal(Vector3.Back, Mathf.DegToRad(9.5f));
+                camera.Size = size;
+                camera.ForceUpdateTransform();
+                var viewportSize = camera.GetViewport().GetVisibleRect().Size;
+                checkerMesh.Size = new Vector2(size * viewportSize.X / viewportSize.Y, size) * 1.005f;
+                using var image = await shot();
+                string path = Path.Combine(frames, $"{state}-{name}.png");
+                if (image.SavePng(path) != Error.Ok) throw new IOException(path);
+            }
+        }
+
+        try
+        {
+            foreach (var layer in layers) layer.Hide();
+            water.Enabled = false;
+            await Gallery("empty");
+            checker.Show();
+            await Gallery("checker");
+            checker.Hide();
+
+            // Fill to half the physical height at the solver's regular rest spacing.
+            var grid = scene.Grid;
+            int height = Mathf.RoundToInt(center.Y / grid.Spacing);
+            var particles = new float[grid.BasinColumns * grid.Slices * height * 8];
+            int i = 0;
+            for (int y = 0; y < height; y++)
+            for (int z = 0; z < grid.Slices; z++)
+            for (int x = 0; x < grid.BasinColumns; x++, i += 8)
+            {
+                particles[i] = (x + 0.5f) * grid.Spacing;
+                particles[i + 1] = (y + 0.5f) * grid.Spacing;
+                particles[i + 2] = (z + 0.5f) * grid.Spacing;
+                particles[i + 3] = 1f;
+            }
+            RenderingServer.CallOnRenderThread(Callable.From(() => { water.Settings = settings.With(WaterSettings.Refraction, 0f); }));
+            scene.RestoreWaterForCheck(particles, 0);
+            water.Enabled = true;
+            await Gallery("half-full");
+            GD.Print($"TANK_GLASS_CAPTURE_OK views={views.Length} water_height={height * grid.Spacing:F2} frames={frames}");
+        }
+        finally
+        {
+            checker.Free();
+            RenderingServer.CallOnRenderThread(Callable.From(() => { water.Settings = settings; }));
+            scene.ResetWater(WaterStart.Fall, false);
+            camera.GlobalTransform = initialPose;
+            camera.Size = initialSize;
+            foreach (var layer in layers) layer.Show();
+        }
+    }
+
     // Exercise the actual camera, compositor and input, and compare rendered pixels at fixed poses.
     public static async Task Run(DamBreak scene)
     {
         string? dir=OS.GetCmdlineUserArgs().FirstOrDefault(s=>s.StartsWith("--surface-frames="))?.Split('=',2)[1];
         var viewport=scene.GetViewport();
         var camera=viewport.GetCamera3D();
-        var effect=camera.Compositor.CompositorEffects[0];
+        var effect=camera.Compositor.CompositorEffects.OfType<WaterSurface>().Single();
         async Task Frame() => await scene.ToSignal(scene.GetTree(),SceneTree.SignalName.ProcessFrame);
         async Task<Image> Shot(string? name=null)
         {
@@ -193,6 +416,27 @@ internal static class SurfaceCheck
             scene._UnhandledInput(key);
         }
 
+        async Task<float> StrokeDifference(Vector3 surfacePoint)
+        {
+            var camera = viewport.GetCamera3D();
+            var effect = camera.Compositor.CompositorEffects.OfType<WaterSurface>().Single();
+            var original = effect.Settings;
+            using var painted = await Capture(null);
+            try
+            {
+                RenderingServer.CallOnRenderThread(Callable.From(() => {
+                    effect.Settings = original.With(WaterSettings.SurfaceStrokes, 0f);
+                }));
+                using var plain = await Capture(null);
+                var uv = camera.UnprojectPosition(surfacePoint) / viewport.GetVisibleRect().Size;
+                return Difference(painted, plain, (Vector2I)(uv * painted.GetSize()), painted.GetHeight() / 22);
+            }
+            finally
+            {
+                RenderingServer.CallOnRenderThread(Callable.From(() => { effect.Settings = original; }));
+            }
+        }
+
         async Task Pair(string name, bool checkState = false)
         {
             var before = checkState ? await scene.ReadParticles() : null;
@@ -202,14 +446,14 @@ internal static class SurfaceCheck
             SwitchStyle();
             if (before == null) return;
             using var restored = await Capture(name + "-restored");
-            // Average across the upper face so a dark gap between animated strokes cannot dominate the check.
+            // The airborne upper face differs by body shading and highlights alone.
             var wet = viewport.GetCamera3D().UnprojectPosition(new Vector3(2.75f, 5.45f, 3.2f));
             var air = viewport.GetCamera3D().UnprojectPosition(new Vector3(3.1f, 0.7f, 3.0f));
             Vector2 scale = (Vector2)natural.GetSize() / viewport.GetVisibleRect().Size;
             int wetRadius = Mathf.Max(4, natural.GetHeight() / 22);
             float waterDelta = Difference(natural, toon, (Vector2I)(wet * scale), wetRadius);
             float airDelta = Difference(natural, toon, (Vector2I)(air * scale));
-            if (waterDelta < 0.06f || airDelta > 0.01f || Difference(toon, restored, (Vector2I)(wet * scale), wetRadius) > 0.01f
+            if (waterDelta < 0.03f || airDelta > 0.01f || Difference(toon, restored, (Vector2I)(wet * scale), wetRadius) > 0.01f
                 || !before.SequenceEqual(await scene.ReadParticles()))
                 throw new InvalidOperationException($"动画水面切换异常 wet={waterDelta:F3} air={airDelta:F3}");
             GD.Print($"TOON_SWITCH_OK wet={waterDelta:F3} air={airDelta:F3} particles={before.Length / 8}");
@@ -246,6 +490,7 @@ internal static class SurfaceCheck
             return;
         }
         await Pair("fall", true);
+        float ballStrokes = await StrokeDifference(new Vector3(2.75f, 5.6f, 3.2f));
         scene.Toggle();
         for (int step = 96; step <= 156; step += 3)
         {
@@ -253,6 +498,10 @@ internal static class SurfaceCheck
             await Pair($"fall-{step:000}");
         }
         scene.ResetWater(WaterStart.Basin);
+        float poolStrokes = await StrokeDifference(new Vector3(3.2f, scene.Grid.BasinLayers * scene.Grid.Spacing, 3.2f));
+        if (ballStrokes > 0.001f || poolStrokes < 0.005f)
+            throw new InvalidOperationException($"水纹覆盖异常，悬空水球 {ballStrokes:F4}，池面 {poolStrokes:F4}");
+        GD.Print($"SURFACE_STROKES_OK ball={ballStrokes:F4} pool={poolStrokes:F4}");
         scene.SelectMaterial(BlockMaterial.Pine);
         scene.ThrowCube();
         for (int step = 0; step <= 120; step += 3)
@@ -261,7 +510,7 @@ internal static class SurfaceCheck
             await Pair($"block-{step:000}");
             if (step == 72 && dir != null)
             {
-                var water = (WaterSurface)viewport.GetCamera3D().Compositor.CompositorEffects[0];
+                var water = viewport.GetCamera3D().Compositor.CompositorEffects.OfType<WaterSurface>().Single();
                 var original = water.Settings;
                 RenderingServer.CallOnRenderThread(Callable.From(() => {
                     water.Settings = original.With(WaterSettings.SurfaceStrokes, 0f);
@@ -324,13 +573,37 @@ internal static class SurfaceCheck
         scene.ResetWater(WaterStart.Basin);
         scene.SelectMaterial(BlockMaterial.Pine);
         scene.ThrowCube();
-        var water = (WaterSurface)scene.GetViewport().GetCamera3D().Compositor.CompositorEffects[0];
+        var water = scene.GetViewport().GetCamera3D().Compositor.CompositorEffects.OfType<WaterSurface>().Single();
         var full = water.Settings;
         var plain = full.With(WaterSettings.SurfaceStrokes, 0f).With(WaterSettings.Glint, 0f);
         void SetAppearance(WaterSettings settings) =>
             RenderingServer.CallOnRenderThread(Callable.From(() => { water.Settings = settings; }));
         try
         {
+            if (OS.GetCmdlineUserArgs().Contains("--crest-compare"))
+            {
+                var camera = scene.GetViewport().GetCamera3D();
+                var target = new Vector3(ParticleSolver.Tank.X * 0.58f, 1.45f, ParticleSolver.Tank.Z * 0.5f);
+                camera.Size = 2.65f;
+                camera.LookAtFromPosition(target + new Vector3(0.8f, 2.1f, 9f), target);
+                foreach (var layer in scene.GetChildren().OfType<CanvasLayer>()) layer.Hide();
+                var off = full.With(WaterSettings.CrestDetail, 0f);
+                for (int step = 0; step <= 160; step += 2)
+                {
+                    if (step != 0) scene.Advance(2);
+                    if (step > 0 && step < 84) continue;
+                    var particles = await scene.ReadParticles();
+                    var body = await scene.ReadCube();
+                    SetAppearance(off);
+                    using var before = await capture($"crest-{step:D3}-off");
+                    SetAppearance(full);
+                    using var after = await capture($"crest-{step:D3}-on");
+                    if (!particles.SequenceEqual(await scene.ReadParticles()) || !body.SequenceEqual(await scene.ReadCube()))
+                        throw new InvalidOperationException($"浪尖细节开关改变了第 {step} 步的物理状态");
+                }
+                GD.Print($"CREST_COMPARE_OK count={scene.Grid.Count}");
+                return;
+            }
             if (OS.GetCmdlineUserArgs().Contains("--entry-slowmo"))
             {
                 await PineEntryMovie.Capture(scene, capture);
@@ -369,7 +642,7 @@ internal static class SurfaceCheck
         scene._UnhandledInput(still);
         var prime=await scene.ReadParticles();
         var camera=scene.GetViewport().GetCamera3D();
-        var effect=camera.Compositor.CompositorEffects[0];
+        var effect=camera.Compositor.CompositorEffects.OfType<WaterSurface>().Single();
         // Three pairs above the pool: within attraction range, beyond range, and pulling apart.
         float[] centers={1.30f,3.15f,5.05f};
         float spacing=scene.Grid.Spacing;
@@ -419,7 +692,19 @@ internal static class SurfaceCheck
         if(before.Center[0]>0.02f || before.Center[2]<0.025f || after.Center[0]<0.025f ||
            after.Center[1]>0.01f || after.Center[2]>0.01f || after.End.Min()<0.018f)
             throw new InvalidOperationException("水桥、独立飞滴或断开后的空气间隙未正确显示");
-        await CheckSpray(scene,shot,dry);
+        // A drop spans only a few native pixels. The display filter repeats a single
+        // sample across 2.5-pixel blocks, which quantizes the measured diameter.
+        var appearance = DamBreak.SessionSettings;
+        try {
+            scene.ApplySettings(appearance.With(WaterSettings.Pixelation, 0));
+            effect.Enabled = false;
+            using var nativeDry = await shot(null);
+            effect.Enabled = true;
+            await CheckSpray(scene,shot,nativeDry);
+        } finally {
+            effect.Enabled = true;
+            scene.ApplySettings(appearance);
+        }
         scene.ResetWater(WaterStart.Fall, false);
         GD.Print("DROPS_OK attraction/beyond_range/neck_formation/neck_rupture/isolated_drops");
     }

@@ -8,17 +8,20 @@ internal partial class WaterSurface : CompositorEffect
 {
     private readonly WaterVolume _volume = new();
     private RD _rd = null!;
-    private Rid _shader, _pipeline, _sampler, _linear, _background;
+    private Rid _shader, _pipeline, _sampler, _linear, _background, _tankBasis;
+    private Transform3D _worldToTank = Transform3D.Identity;
     private Texture2D _waveMask = null!, _sparkleMask = null!;
     private Curve _shimmer = null!;
     private Rid _waveTexture, _sparkleTexture, _waveSampler;
-    private Rid _set, _color, _depth;
+    private Rid _set, _color, _depth, _focusDepth;
     private Vector2I _size;
     private bool _failed;
     private float _spacing;
     internal volatile bool Toon = true;
     internal volatile float SimulationTime;
+    internal Vector2I RenderSize => _size;
     internal float Split { get; set; }
+    internal CameraDepthOfField? DepthOfField { get; set; }
     internal WaterSettings Settings { get; set; } = WaterSettings.Defaults;
     public Action<string>? Failed { get; set; }
 
@@ -39,6 +42,8 @@ internal partial class WaterSurface : CompositorEffect
             throw new InvalidOperationException(spirv.CompileErrorCompute);
         _shader = Checked(_rd.ShaderCreateFromSpirV(spirv, "Screen-space water"));
         _pipeline = Checked(_rd.ComputePipelineCreate(_shader));
+        _tankBasis = Checked(_rd.UniformBufferCreate(48));
+        SetTankTransform(Transform3D.Identity);
         using var sampler = new RDSamplerState();
         _sampler = Checked(_rd.SamplerCreate(sampler));
         sampler.MinFilter = sampler.MagFilter = RD.SamplerFilter.Linear;
@@ -56,6 +61,19 @@ internal partial class WaterSurface : CompositorEffect
         _waveSampler = Checked(_rd.SamplerCreate(sampler));
     }
 
+    internal void SetTankTransform(Transform3D transform)
+    {
+        _worldToTank = transform.Inverse();
+        if (!_tankBasis.IsValid) return;
+        var basis = transform.Basis;
+        Span<float> axes = stackalloc float[] {
+            basis.X.X, basis.X.Y, basis.X.Z, 0,
+            basis.Y.X, basis.Y.Y, basis.Y.Z, 0,
+            basis.Z.X, basis.Z.Y, basis.Z.Z, 0
+        };
+        _rd.BufferUpdate(_tankBasis, 0, 48, MemoryMarshal.AsBytes(axes));
+    }
+
     public override void _RenderCallback(int callbackType, RenderData data)
     {
         if (!_pipeline.IsValid || _failed || callbackType != (int)EffectCallbackTypeEnum.PostTransparent) return;
@@ -70,16 +88,16 @@ internal partial class WaterSurface : CompositorEffect
             var color = buffers.GetColorLayer(0, false);
             var depth = buffers.GetDepthLayer(0, false);
             _volume.Update(Settings);
-            Bind(color, depth);
+            Bind(color, depth, CameraDepthOfField.DepthLayer(buffers, DepthOfField?.Active == true));
             var camera = data.GetRenderSceneData();
-            var transform = camera.GetCamTransform();
+            var transform = _worldToTank * camera.GetCamTransform();
             var projection = camera.GetCamProjection();
             var tank = ParticleSolver.Tank;
             var basis = transform.Basis;
             var origin = transform.Origin;
             // GetCamProjection already includes Godot's GPU reversed-Z correction.
             float near = (projection.W.Z-1f)/projection.Z.Z, far = projection.W.Z/projection.Z.Z;
-            // Orthographic camera. Each column is a world-space camera axis.
+            // Orthographic camera axes in tank coordinates.
             float time = SimulationTime;
             Span<float> constants = stackalloc float[] {
                 basis.X.X,basis.X.Y,basis.X.Z,origin.X, basis.Y.X,basis.Y.Y,basis.Y.Z,origin.Y,
@@ -128,9 +146,9 @@ internal partial class WaterSurface : CompositorEffect
         _background = Image(RD.DataFormat.R16G16B16A16Sfloat);
     }
 
-    private void Bind(Rid color, Rid depth)
+    private void Bind(Rid color, Rid depth, Rid focusDepth)
     {
-        if (color==_color && depth==_depth && _set.IsValid && _rd.UniformSetIsValid(_set)) return;
+        if (color==_color && depth==_depth && focusDepth==_focusDepth && _set.IsValid && _rd.UniformSetIsValid(_set)) return;
         ReleaseSet();
         var uniforms = new Godot.Collections.Array<RDUniform>();
         void Add(RD.UniformType type, Rid rid, Rid extra = default)
@@ -146,9 +164,12 @@ internal partial class WaterSurface : CompositorEffect
         Add(RD.UniformType.Image,_background);
         Add(RD.UniformType.SamplerWithTexture,_waveSampler,_waveTexture);
         Add(RD.UniformType.SamplerWithTexture,_waveSampler,_sparkleTexture);
+        Add(RD.UniformType.UniformBuffer,_tankBasis);
+        Add(RD.UniformType.Image,focusDepth);
         _set = Checked(_rd.UniformSetCreate(uniforms,_shader,0));
         _color = color;
         _depth = depth;
+        _focusDepth = focusDepth;
     }
 
     private void ReleaseSet()
@@ -169,6 +190,7 @@ internal partial class WaterSurface : CompositorEffect
     public void Release()
     {
         ReleaseImages();
+        Free(ref _tankBasis);
         Free(ref _waveSampler);
         Free(ref _linear); Free(ref _sampler); Free(ref _pipeline); Free(ref _shader);
         _volume.Release();

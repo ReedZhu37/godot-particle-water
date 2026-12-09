@@ -19,6 +19,7 @@ public partial class DamBreak : Node3D
     private TankView _view = null!;
     private TankController _controller = null!;
     private SimulationPanel _panel = null!;
+    private ColorRect _pixelDisplay = null!;
     private bool _ready, _running, _checking;
     private WaterStart _start = WaterStart.Fall;
     private int _steps;
@@ -58,21 +59,32 @@ public partial class DamBreak : Node3D
         var args = OS.GetCmdlineUserArgs();
         bool angleStudy=args.Contains("--verify-contact-angle");
         bool solverStudy=args.Contains("--verify-solvers");
+        bool wallFrictionStudy=args.Contains("--verify-wall-friction");
         if (solverStudy && args.Contains("--quick"))
             _sessionSettings=SessionSettings.With(WaterSettings.Resolution, 1);
         bool dropStudy=angleStudy && !args.Contains("--basin");
         float sampleSpacing=dropStudy ? (args.Contains("--fine") ? 0.04f : 0.08f) : 0;
-        _solver=new ParticleSolver(SessionSettings, dropStudy ? ContactAngleCheck.SphericalCap(sampleSpacing,90) : null,sampleSpacing);
-        _checking = angleStudy || args.Contains("--verify") || args.Contains("--verify-surface") ||
-            args.Contains("--verify-blocks") || solverStudy || args.Contains("--verify-toon") || args.Contains("--study-water-entry");
+        float[]? seed = dropStudy ? ContactAngleCheck.SphericalCap(sampleSpacing,90) : null;
+        if (DensityStudy.Enabled)
+        {
+            sampleSpacing = ParticleSolver.Tank.X / (args.Contains("--baseline") ? 80 : 425);
+            seed = DensityStudy.Seed(sampleSpacing);
+        }
+        _solver=new ParticleSolver(SessionSettings, seed, sampleSpacing, DensityStudy.Enabled && args.Contains("--short-step") ? 5 : 1);
+        _checking = DensityStudy.Enabled || args.Contains("--measure-density") || args.Contains("--measure-motion") || angleStudy || wallFrictionStudy || args.Contains("--verify") || args.Contains("--verify-surface") ||
+            args.Contains("--verify-blocks") || solverStudy || args.Contains("--verify-toon") ||
+            args.Contains("--study-water-entry") || args.Contains("--verify-tank") || args.Contains("--verify-water-emitter");
         VerificationControlsClock = _checking;
         _view = new TankView(this);
         _controller = new TankController(this, _view, _solver);
         GetWindow().FocusExited += CancelInteraction;
+        GetWindow().MouseExited += _controller.PointerExited;
         _view.Water.Settings = SessionSettings;
-        _panel = new SimulationPanel(this, _view.SetParticleColor, _view.SetComparisonSplit, _console.Open);
+        _panel = new SimulationPanel(this, _view.SetParticleColor, _view.SetComparisonSplit, _console);
         _view.Water.Failed = SurfaceFailed;
         AddChild(_console);
+        _pixelDisplay = GetNode<ColorRect>("PixelDisplay");
+        _pixelDisplay.Visible = SessionSettings[WaterSettings.Pixelation] != 0f;
         _panel.UpdateSettings(SessionSettings);
         UpdateWaterDisplay();
         SelectMaterial(NextMaterial);
@@ -83,15 +95,25 @@ public partial class DamBreak : Node3D
             ? GD.Load<RDShaderFile>("res://Shaders/Apic.glsl")?.GetSpirV() : null;
         var surfaceSpirv = GD.Load<RDShaderFile>("res://Shaders/WaterSurface.glsl")?.GetSpirV();
         var volumeSpirv = GD.Load<RDShaderFile>("res://Shaders/WaterVolume.glsl")?.GetSpirV();
+        var glassSpirv = GD.Load<RDShaderFile>("res://Shaders/TankGlass.glsl")?.GetSpirV();
+        var focusSpirv = GD.Load<RDShaderFile>("res://Shaders/CameraDepthOfField.glsl")?.GetSpirV();
         var waveMask = GD.Load<Texture2D>("res://Shaders/T_WaterWaves_M.png");
         var sparkleMask = GD.Load<Texture2D>("res://Shaders/T_SparkleMask_M.png");
         var shimmer = GD.Load<Curve>("res://Shaders/WaterShimmer.tres");
         var mesh = _view.Instances.GetRid();
-        var cube = _view.CubeInstance.GetRid();
-        var duck = _view.DuckInstance.GetRid();
+        var bodyMeshes = _view.BodyMeshRids();
         RenderingServer.CallOnRenderThread(Callable.From(() => {
             try {
-                _solver.Initialize(spirv,mesh,cube,duck,apicSpirv);
+                _solver.Initialize(spirv,mesh,bodyMeshes,apicSpirv);
+                try { _view.Glass.Initialize(glassSpirv); }
+                catch (Exception e) { GD.PushWarning($"玻璃材质初始化失败：{e.Message}"); }
+                try {
+                    _view.DepthOfField.Initialize(focusSpirv);
+                    _view.DepthOfField.Strength = SessionSettings[WaterSettings.DepthOfField];
+                } catch (Exception e) {
+                    GD.PushWarning($"相机景深初始化失败：{e.Message}");
+                    Callable.From(_panel.DepthOfFieldUnavailable).CallDeferred();
+                }
                 try {
                     if (surfaceSpirv == null || volumeSpirv == null) throw new InvalidOperationException("无法导入水面着色器");
                     if (!angleStudy)
@@ -115,6 +137,21 @@ public partial class DamBreak : Node3D
         if (_checking)
         {
             try {
+                if (OS.GetCmdlineUserArgs().Contains("--measure-motion"))
+                {
+                    await RuntimeMotionCheck.Run(this, rotation =>
+                    {
+                        if (_view.SetTankRotation(rotation)) PublishTankTransform();
+                    });
+                    GetTree().Quit();
+                    return;
+                }
+                if (DensityStudy.Enabled || OS.GetCmdlineUserArgs().Contains("--measure-density"))
+                {
+                    await DensityStudy.Run(this);
+                    GetTree().Quit();
+                    return;
+                }
                 if (OS.GetCmdlineUserArgs().Contains("--verify-contact-angle"))
                 {
                     if (OS.GetCmdlineUserArgs().Contains("--basin")) await ContactAngleCheck.RunBasin(this);
@@ -124,8 +161,12 @@ public partial class DamBreak : Node3D
                 }
                 if (OS.GetCmdlineUserArgs().Contains("--study-water-entry")) await SurfaceCheck.CompareStyles(this, entryStudy: true);
                 if (OS.GetCmdlineUserArgs().Contains("--verify-toon")) await SurfaceCheck.CompareStyles(this);
+                if (OS.GetCmdlineUserArgs().Contains("--verify-tank")) await SurfaceCheck.CheckTankRotation(this);
+                if (OS.GetCmdlineUserArgs().Contains("--verify-wall-friction")) await SolverCheck.CheckWallFriction(this);
                 if (OS.GetCmdlineUserArgs().Contains("--verify-surface")) await SurfaceCheck.Run(this);
                 if (OS.GetCmdlineUserArgs().Contains("--verify-solvers")) await SolverCheck.CheckSolvers(this);
+                if (OS.GetCmdlineUserArgs().Contains("--verify-water-emitter") && !OS.GetCmdlineUserArgs().Contains("--verify"))
+                    await SolverCheck.CheckWaterEmitter(this);
                 if (OS.GetCmdlineUserArgs().Contains("--verify")) await SolverCheck.Run(this);
                 else if (OS.GetCmdlineUserArgs().Contains("--verify-blocks")) await SolverCheck.CheckMultipleBlocks(this);
                 GetTree().Quit();
@@ -176,6 +217,12 @@ public partial class DamBreak : Node3D
         _panel.ShowWaterStyle(_view.Water.Toon);
     }
 
+    internal void ToggleDepthOfField() => ApplySettings(SessionSettings.With(WaterSettings.DepthOfField,
+        SessionSettings[WaterSettings.DepthOfField] > 0f ? 0f : WaterSettings.DepthOfFieldPreset));
+
+    internal void TogglePixelation() => ApplySettings(SessionSettings.With(WaterSettings.Pixelation,
+        SessionSettings[WaterSettings.Pixelation] == 0f ? 1f : 0f));
+
     internal void Toggle()
     {
         if (!_ready) return;
@@ -195,13 +242,14 @@ public partial class DamBreak : Node3D
         if (!_ready) return;
         _start = start;
         CancelInteraction();
-        _running = play ?? start != WaterStart.Drops;
+        ResetTankRotation();
+        _running = play ?? start is WaterStart.Fall or WaterStart.Basin;
         _steps = 0;
         _accumulator = 0;
         _view.ClearBlocks();
         _waterGeneration++;
-        _view.Instances.VisibleInstanceCount=Grid.Count;
-        _panel.WaterCount(Grid.Count);
+        int count = _solver.StartCount(start);
+        ShowWaterCount(count);
         RenderingServer.CallOnRenderThread(Callable.From(() => _solver.Reset(start)));
         Refresh();
     }
@@ -214,14 +262,20 @@ public partial class DamBreak : Node3D
         int slot = _view.AppendBlock(_solver);
         RenderingServer.CallOnRenderThread(Callable.From(() => _solver.Throw(target,kind,slot)));
     }
-    internal void PlaceCube(Vector3 point) => PlaceBody(point, NextMaterial, false);
-    internal void PlaceDuck(Vector3 point) => PlaceBody(point, BlockMaterial.Foam, true);
+    internal void PlaceCube(Vector3 point) => PlaceBody(point, BodyShape.Cube);
+    internal void PlaceDuck(Vector3 point) => PlaceBody(point, BodyShape.Duck);
+    internal void PlaceSwimRing(Vector3 point) => PlaceBody(point, BodyShape.SwimRing);
 
-    private void PlaceBody(Vector3 point, BlockMaterial kind, bool duck)
+    internal void PlaceBody(Vector3 point, BodyShape shape)
     {
         if (!_ready) return;
-        int slot = _view.AppendBlock(_solver, duck);
-        RenderingServer.CallOnRenderThread(Callable.From(() => _solver.PlaceBody(point,kind,slot)));
+        var kind = shape switch {
+            BodyShape.Cube => NextMaterial,
+            BodyShape.Sailboat => BlockMaterial.Pine,
+            _ => BlockMaterial.Foam
+        };
+        int slot = _view.AppendBlock(_solver, shape);
+        RenderingServer.CallOnRenderThread(Callable.From(() => _solver.PlaceBody(point,kind,shape,slot)));
     }
 
     internal void PlaceWater(Vector3 point)
@@ -232,22 +286,25 @@ public partial class DamBreak : Node3D
             var result=_solver.AddWater(point);
             Callable.From(() => {
                 if (!_ready || generation!=_waterGeneration) return;
-                if (result.Error.Length==0) {
-                    _view.Instances.VisibleInstanceCount=result.Count;
-                    _panel.WaterCount(result.Count);
-                }
+                if (result.Error.Length==0) ShowWaterCount(result.Count);
                 if (_controller.PlacingWater)
                     WaterHint(result.Error.Length==0 ? "已加入水团 · 点击可继续放置 · Esc 结束" : result.Error+" · Esc 结束");
             }).CallDeferred();
         }));
     }
+    private void ShowWaterCount(int count)
+    {
+        _view.Instances.VisibleInstanceCount = count;
+        _panel.WaterCount(count);
+        if (count == Grid.Capacity) _controller.EmitterAtCapacity();
+    }
+
     internal void WaterHint(string message) => _panel.WaterHint(message);
+    internal void ShowWaterEmitterSelected(bool selected) => _panel.ShowWaterEmitterSelected(selected);
+    internal void InteractionControlsOpened() => _controller.ControlsOpened();
     public override void _Process(double delta)
     {
-        if (_controller.Active) {
-            if (_console.IsOpen) CancelInteraction();
-            else _controller.UpdatePreview();
-        }
+        if (_controller.Active && !_panel.IsOpen && !_console.IsOpen) _controller.UpdatePreview();
         if (!_running || !_ready || VerificationControlsClock) return;
         _accumulator = Math.Min(_accumulator + delta, 4 * (double)ParticleSolver.Dt);
         int steps = (int)(_accumulator / ParticleSolver.Dt);
@@ -258,7 +315,17 @@ public partial class DamBreak : Node3D
     internal void Advance(int steps)
     {
         WaterStir stir = steps > 0 ? _controller.ConsumeStir(steps) : default;
-        RenderingServer.CallOnRenderThread(Callable.From(() => _solver.Advance(steps, stir)));
+        Vector3? emitter = _controller.EmitterPosition;
+        int generation = _waterGeneration;
+        RenderingServer.CallOnRenderThread(Callable.From(() => {
+            int previousCount = _solver.Count;
+            _solver.Advance(steps, stir, emitter);
+            int count = _solver.Count;
+            if (count != previousCount) Callable.From(() => {
+                if (!_ready || generation != _waterGeneration) return;
+                ShowWaterCount(count);
+            }).CallDeferred();
+        }));
         _steps += steps;
         Refresh();
     }
@@ -276,11 +343,13 @@ public partial class DamBreak : Node3D
             }
             return;
         }
+        _pixelDisplay.Visible = settings[WaterSettings.Pixelation] != 0f;
         _panel.UpdateSettings(settings);
         RenderingServer.CallOnRenderThread(Callable.From(() => {
             try {
                 _solver.ApplySettings(settings);
                 _view.Water.Settings=settings;
+                _view.DepthOfField.Strength=settings[WaterSettings.DepthOfField];
             } catch (Exception e) { Callable.From(() => Fail(e.Message)).CallDeferred(); }
         }));
         if (solverChanged) ResetCurrent();
@@ -310,6 +379,7 @@ public partial class DamBreak : Node3D
     internal Task<float[]> ReadParticles() => ReadGpu(_solver.Snapshot);
     internal Task<float[]> ReadCube(int index = -1) => ReadGpu(() => _solver.CubeSnapshot(index));
     internal Task<float[]> ReadDynamics(int index = -1) => ReadGpu(() => _solver.DynamicsSnapshot(index));
+    internal Task<Vector2I> ReadSurfaceSize() => ReadGpu(() => _view.Water.RenderSize);
     internal void RestoreWaterForCheck(float[] water, int atStep)
     {
         RenderingServer.CallOnRenderThread(Callable.From(() => _solver.RestoreWaterForCheck(water)));
@@ -321,9 +391,9 @@ public partial class DamBreak : Node3D
         NextMaterial = kind;
         _panel.SelectMaterial(kind);
     }
-    private static Task<float[]> ReadGpu(Func<float[]> read)
+    private static Task<T> ReadGpu<T>(Func<T> read)
     {
-        var result = new TaskCompletionSource<float[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var result = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
         RenderingServer.CallOnRenderThread(Callable.From(() => {
             try { result.SetResult(read()); }
             catch (Exception e) { result.SetException(e); }
@@ -332,8 +402,36 @@ public partial class DamBreak : Node3D
     }
     internal void TogglePlacement() => ToggleInteraction(TankTool.Block);
     internal void ToggleDuckPlacement() => ToggleInteraction(TankTool.Duck);
+    internal void ToggleSwimRingPlacement() => ToggleInteraction(TankTool.SwimRing);
+    internal void TogglePufferfishPlacement() => ToggleInteraction(TankTool.Pufferfish);
+    internal void ToggleStarfishPlacement() => ToggleInteraction(TankTool.Starfish);
+    internal void ToggleCoralPlacement() => ToggleInteraction(TankTool.Coral);
+    internal void ToggleSailboatPlacement() => ToggleInteraction(TankTool.Sailboat);
     internal void ToggleWaterPlacement() => ToggleInteraction(TankTool.Water);
+    internal void ToggleWaterEmitter() => ToggleInteraction(TankTool.WaterEmitter);
     internal void ToggleStir() => ToggleInteraction(TankTool.Stir);
+    internal void ToggleTankRotation() => ToggleInteraction(TankTool.Rotate);
+
+    internal void RotateTank(Vector2 delta, bool spin)
+    {
+        if (_view.RotateTank(delta, spin)) PublishTankTransform();
+    }
+
+    internal void ResetTankRotation()
+    {
+        if (_ready && _view.ResetTankRotation()) PublishTankTransform();
+    }
+
+    private void PublishTankTransform()
+    {
+        var transform = _view.TankTransform;
+        var down = transform.Basis.Inverse() * Vector3.Down;
+        RenderingServer.CallOnRenderThread(Callable.From(() => {
+            _solver.SetGravityDirection(down);
+            _view.Water.SetTankTransform(transform);
+            _view.Glass.SetTankTransform(transform);
+        }));
+    }
 
     private void ToggleInteraction(TankTool tool)
     {
@@ -344,11 +442,18 @@ public partial class DamBreak : Node3D
     internal void CancelInteraction() => _controller.Cancel();
     public override void _Input(InputEvent ev)
     {
-        if (_ready && _controller.Active && !_console.IsOpen && _controller.CapturedInput(ev)) GetViewport().SetInputAsHandled();
+        if (_ready && _controller.Active && !_console.IsOpen && !_panel.IsCommandPage && _controller.CapturedInput(ev)) GetViewport().SetInputAsHandled();
     }
     public override void _UnhandledInput(InputEvent ev)
     {
         if (_console.IsOpen) return;
+        if (_panel.IsCommandPage) {
+            if (ev is InputEventKey { Pressed: true, Echo: false, Keycode: Key.Escape }) {
+                _panel.Back();
+                GetViewport().SetInputAsHandled();
+            }
+            return;
+        }
         if (ev is InputEventKey { Pressed: true, Echo: false } key)
         {
             switch (key.Keycode)
@@ -362,7 +467,9 @@ public partial class DamBreak : Node3D
                 case Key.R: ResetCurrent(); break;
                 case Key.B: TogglePlacement(); break;
                 case Key.D: ToggleDuckPlacement(); break;
+                case Key.S: ToggleSwimRingPlacement(); break;
                 case Key.G: ToggleWaterPlacement(); break;
+                case Key.F: ToggleTankRotation(); break;
                 case Key.T: ResetWater(WaterStart.Basin); break;
                 case Key.C: ResetWater(WaterStart.Drops); break;
                 case Key.H: ToggleWaterStyle(); break;
@@ -380,9 +487,12 @@ public partial class DamBreak : Node3D
     {
         _ready = _running = false;
         GetWindow().FocusExited -= CancelInteraction;
+        GetWindow().MouseExited -= _controller.PointerExited;
         CancelInteraction();
         RenderingServer.CallOnRenderThread(Callable.From(() => {
+            _view.Glass.Release();
             _view.Water.Release();
+            _view.DepthOfField.Release();
             _solver.Release();
         }));
     }

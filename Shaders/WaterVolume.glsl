@@ -18,11 +18,22 @@ layout(push_constant,std430) uniform Params {
     vec4 tank;          // tank dimensions and rest spacing
     vec4 fit;           // fit reach in spacings, rim stretch, rim smoothing, sparse sheet coverage
     vec4 support;       // isolated and connected support radii (in spacings), spray scale, entry sheet strength
+    vec4 detail;        // strength of moving crest and spray detail
 } pc;
 const float fixed_point=65536.0;
 int flatten(ivec3 p,ivec3 dims) { return p.x+dims.x*(p.y+dims.y*p.z); }
 ivec3 cell(vec3 p) { return clamp(ivec3(floor(p/(pc.tank.w*pc.fit.x))),ivec3(0),pc.grid_count.xyz-1); }
 int link_offset() { return pc.grid_count.x*pc.grid_count.y*pc.grid_count.z; }
+float moving_detail(vec3 p,vec3 velocity) {
+    vec3 gap=min(p,pc.tank.xyz-p);
+    return pc.detail.x*smoothstep(0.6,5.0,dot(velocity,velocity))
+           *smoothstep(0.9,2.5,min(gap.x,min(gap.y,gap.z))/pc.tank.w);
+}
+float variation_for(uint id) {
+    uint seed=id*747796405u+2891336453u;
+    uint bits=((seed>>((seed>>28u)+4u))^seed)*277803737u;
+    return float((bits>>22u)^bits)/4294967295.0;
+}
 void insert_particle(uint i) {
     grid[link_offset()+i]=atomicExchange(grid[flatten(cell(particles[i].position.xyz),pc.grid_count.xyz)],i+1u);
 }
@@ -73,6 +84,8 @@ void fit_kernel(uint i) {
     // Fade the normal component of the center shift smoothly next to each wall.
     center=mix(p,center,smoothstep(vec3(0.65*d),vec3(1.5*d),min(p,pc.tank.xyz-p)));
     float amplitude=1.5666815*d*d*d*inversesqrt(determinant(squared)); // normalized 3D Poly6
+    vec3 velocity=particles[i].velocity.xyz;
+    float motion=moving_detail(p,velocity);
     // In a thin patch the cofactor matrix is dominated by the sheet normal.
     // Extend the optical footprint in the other two directions at its original peak.
     if(pc.fit.w>0.0 && rim>0.0 && near_weight<5.0) {
@@ -87,18 +100,24 @@ void fit_kernel(uint i) {
         sheet*=1.0-smoothstep(2.0,5.0,near_weight);
         mat3 tangent=mat3(1.0)-cof/max(area,1e-6);
         squared+=pc.fit.w*sheet*2.5*support*support*tangent;
+        // Compress the normal of a fast, essentially planar rim. Project the
+        // covariance on both sides to keep the fitted ellipsoid positive definite.
+        mat3 flatten_rim=mat3(1.0)-0.38*sheet*motion*(mat3(1.0)-tangent);
+        squared=flatten_rim*squared*flatten_rim;
     }
     // Shrink only the optical footprint. Keeping its peak avoids a brighter, denser bead.
     // Hash the persistent particle index so the size follows the drop across voxels.
-    uint seed=particle_ids[i]*747796405u+2891336453u;
-    uint bits=((seed>>((seed>>28u)+4u))^seed)*277803737u;
-    float variation=float((bits>>22u)^bits)/4294967295.0;
+    float variation=variation_for(particle_ids[i]);
     float isolation=smoothstep(1.8*1.8,spray_reach*spray_reach,nearest2);
     float scale=1.0-isolation*(1.0-pc.support.z)*mix(0.75,1.25,variation);
+    float split=motion*isolation*smoothstep(0.35,0.85,variation);
+    scale*=1.0-0.16*split;
     squared*=scale*scale;
     mat3 metric=inverse(squared);
-    shapes[i]=Kernel(vec4(center,amplitude),vec4(sqrt(vec3(squared[0][0],squared[1][1],squared[2][2])),0),
-                     vec4(metric[0],0),vec4(metric[1],0),vec4(metric[2],0));
+    // Pack the trailing optical drop in the unused lanes of the fitted kernel.
+    vec3 trail=-velocity*inversesqrt(max(dot(velocity,velocity),1e-8))*d*(1.15+0.55*variation)*split;
+    shapes[i]=Kernel(vec4(center,amplitude),vec4(sqrt(vec3(squared[0][0],squared[1][1],squared[2][2])),split),
+                     vec4(metric[0],trail.x),vec4(metric[1],trail.y),vec4(metric[2],trail.z));
 }
 
 void scatter_kernel(Kernel k,uint lane) {
@@ -119,6 +138,16 @@ void scatter_kernel(Kernel k,uint lane) {
         v=end-abs(end-abs(v));
         atomicAdd(density[flatten(v,pc.volume_pass.xyz)],uint(round(fixed_point*value)));
     }
+}
+
+// The optical drop shares the primary particle trajectory; it costs one small
+// scatter only when its peak can approach the visible surface threshold.
+void scatter_spray(vec3 p,float split,vec3 offset,uint lane) {
+    if(split<0.12) return;
+    float r=pc.tank.w*mix(0.48,0.64,split);
+    mat3 metric=mat3(1.0/(r*r));
+    scatter_kernel(Kernel(vec4(p+offset,1.45*split),vec4(vec3(r),0),
+        vec4(metric[0],0),vec4(metric[1],0),vec4(metric[2],0)),lane);
 }
 
 // Sum nearby, co-moving secondary samples. The second neighbor matters:
@@ -157,6 +186,11 @@ void scatter_entry(EntrySample s,uint id,uint lane) {
     across=dot(across,across)>1e-8 ? normalize(across) : vec3(1,0,0);
     vec3 normal=normalize(cross(along,across));
     vec3 r=pc.tank.w*mix(vec3(2.8,2.45,0.72),vec3(0.64),breakup);
+    float detail=moving_detail(s.position_age.xyz,velocity);
+    float variation=variation_for(id);
+    float split=detail*breakup*smoothstep(0.35,0.85,variation);
+    r.z*=1.0-0.32*detail*(1.0-breakup);
+    r*=1.0-0.16*split;
     mat3 axes=mat3(along,across,normal);
     mat3 inverse_axes=mat3(along/r.x,across/r.y,normal/r.z);
     mat3 metric=inverse_axes*transpose(inverse_axes);
@@ -168,6 +202,8 @@ void scatter_entry(EntrySample s,uint id,uint lane) {
         vec4(sqrt(vec3(squared[0][0],squared[1][1],squared[2][2])),0),
         vec4(metric[0],0),vec4(metric[1],0),vec4(metric[2],0));
     scatter_kernel(k,lane);
+    scatter_spray(s.position_age.xyz,split*fade*pc.support.w,
+                  -along*pc.tank.w*(1.15+0.55*variation)*split,lane);
 }
 
 void main() {
@@ -176,7 +212,9 @@ void main() {
     int pass=pc.volume_pass.w;
     if(pass==2) {
         if(group<uint(pc.grid_count.w)) {
-            scatter_kernel(shapes[group],gl_LocalInvocationIndex);
+            Kernel k=shapes[group];
+            scatter_kernel(k,gl_LocalInvocationIndex);
+            scatter_spray(k.center_weight.xyz,k.extent.w,vec3(k.row0.w,k.row1.w,k.row2.w),gl_LocalInvocationIndex);
             if(pc.support.w>0.0) {
                 EntrySample s=entry[group]; // One workgroup per stable source ID.
                 if(s.position_age.w>0.0) scatter_entry(s,group,gl_LocalInvocationIndex);

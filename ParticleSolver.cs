@@ -4,7 +4,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using RD = Godot.RenderingDevice;
 
-internal enum WaterStart { Fall, Basin, Drops }
+internal enum WaterStart { Fall, Basin, Drops, WallDrops }
 
 internal readonly record struct WaterStir(Vector3 Origin, Vector3 Direction, Vector3 Acceleration);
 
@@ -19,6 +19,8 @@ internal readonly record struct ParticleGrid(int Level, int SampleCount = 0, flo
     public float Spacing => SampleSpacing>0 ? SampleSpacing : ParticleSolver.Tank.Z/Slices;
     public float Radius => Spacing*0.45625f;
     public float Support => Spacing*2;
+    public Vector3 EmitterMargin => new(ParticleSolver.EmitterRadius + Radius, Radius,
+        ParticleSolver.EmitterRadius + Radius);
 }
 
 internal sealed class ParticleSolver
@@ -28,13 +30,17 @@ internal sealed class ParticleSolver
     private float Spacing => Grid.Spacing;
     private float Support => Grid.Support;
     public const float Dt = 1f / 90f;
-    public static readonly Vector3 Tank = Vector3.One*6.4f;
+    public static readonly Vector3 Tank = DensityStudy.Enabled
+        ? new Vector3(6.4f, 1.92f, 1.28f) : Vector3.One*6.4f;
     public const float BlobRadius = 0.56f;
+    internal const float EmitterRadius = 0.23f;
+    private const float EmitterSpeed = 3f;
     public const float CubeHalf = 0.43f;
     internal const float StirRadius = 0.65f;
     private const uint StirOffset = 64;
+    private const uint GravityDirectionOffset = StirOffset + 48;
     private const int BodyHeaderBytes = 7 * 16; // Transform, velocity/size, spin/density, hydro, and contact/material.
-    private const int BodyBytes = BodyHeaderBytes + (3 + 2 * DuckCollision.BoxCount) * 16;
+    private const int BodyBytes = BodyHeaderBytes + (3 + 2 * CompoundCollision.MaxBoxes) * 16;
     // One partial per workgroup and block. The shader stores 4 x 40 height bins and two vec4 sums.
     private const int MaxGroupsPerBlock = 128;
     private const int BlockPartialBytes = 4 * 40 * sizeof(uint) + 2 * 16;
@@ -50,16 +56,21 @@ internal sealed class ParticleSolver
     private enum GridPass { Clear, Scatter, Normalize, Divergence, Pressure, Project, Extend, Gather }
     private RDShaderSpirV? _apicCode;
     private Rid _apicPipeline, _apicSet, _apicAffine, _apicNodes;
-    private int _wcSubsteps = 1;
+    private readonly int _pbfSubsteps;
+    private int _substeps = 1;
     private uint AffineBytes => (uint)Grid.Capacity * 48;
     private int ApicNodes => (_grid.X+1) * (_grid.Y+1) * (_grid.Z+1);
     private uint ApicGridBytes => (uint)ApicNodes * 80;
 
     private readonly Vector3I _grid;
     private readonly List<Rid> _owned = new();
-    private readonly byte[] _initial, _stillWater;
+    private readonly byte[] _initial, _stillWater, _wallDrops;
+    private readonly Vector2[] _emitterSites;
+    private readonly float[] _emitterParticles;
+    private readonly int[] _emitterIds;
+    private double _distanceToNextLayer;
     private WaterSettings _settings;
-    private readonly List<BlockMaterial> _materials = new();
+    private readonly List<(BlockMaterial Material, BodyShape Shape)> _bodyProperties = new();
     private readonly byte[][] _constants = new byte[Enum.GetValues<Pass>().Length][];
     private RD _rd = null!;
     private Rid _shader, _pipeline, _set, _state, _bodies, _contacts, _grab, _blockPartials;
@@ -72,19 +83,24 @@ internal sealed class ParticleSolver
     private const int SortInterval = 12;
     internal Rid ParticleState => _workingState;
     internal Rid ParticleIds => _particleIds;
-    internal bool HasBlocks => _materials.Count > 0;
+    internal bool HasBlocks => _bodyProperties.Count > 0;
     internal Rid EntryWater { get; private set; }
     internal ulong Revision { get; private set; }
 
-    public ParticleSolver(WaterSettings settings, float[]? verificationSeed=null, float sampleSpacing=0)
+    public ParticleSolver(WaterSettings settings, float[]? verificationSeed=null, float sampleSpacing=0, int pbfSubsteps=1)
     {
+        _pbfSubsteps=pbfSubsteps;
         _settings=settings;
         Grid=new ParticleGrid((int)settings[WaterSettings.Resolution],verificationSeed?.Length/8 ?? 0,sampleSpacing);
+        _emitterSites = MakeEmitterDisk();
+        _emitterParticles = new float[_emitterSites.Length * 8];
+        _emitterIds = new int[_emitterSites.Length];
         Count=Grid.Count;
         _grid=(Vector3I)(Tank/Support).Ceil();
         _initial=verificationSeed==null ? MakeFallingState()
             : MemoryMarshal.AsBytes(verificationSeed.AsSpan()).ToArray();
         _stillWater=verificationSeed==null ? MakeBasinState() : _initial;
+        _wallDrops=MakeWallDropState();
     }
 
     private byte[] MakeFallingState()
@@ -154,6 +170,29 @@ internal sealed class ParticleSolver
         return seed;
     }
 
+    private byte[] MakeWallDropState()
+    {
+        var samples = new List<float>();
+        // Keep two beads at equal height. Only the right bead receives a descending drop.
+        const float fedX = 3.8f, beadY = 3.1f;
+        void Add(float x, float y, float z, float verticalSpeed = 0) =>
+            samples.AddRange(new[] { x, y, z, 1f, 0f, verticalSpeed, 0f, 0f });
+
+        Add(2.4f, beadY, Grid.Radius);
+        Add(fedX, beadY, Grid.Radius);
+        Add(4.8f, beadY, 0.8f); // Free-fall control clear of the pane.
+        for (int depth = 0; depth <= 2; depth++)
+        for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++)
+        {
+            if (x*x+y*y+depth*depth>5) continue;
+            Add(fedX+x*Spacing, beadY+1.4f+y*Spacing, Grid.Radius+depth*Spacing, -2f);
+        }
+        return MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(samples)).ToArray();
+    }
+
+    internal int StartCount(WaterStart start) => start == WaterStart.WallDrops ? _wallDrops.Length / 32 : Grid.Count;
+
     // Density of an interior particle on the initial lattice, in normalized Poly6 units.
     private float RestDensity()
     {
@@ -170,7 +209,7 @@ internal sealed class ParticleSolver
     }
 
     // Every method below runs on the rendering thread of the main RenderingDevice.
-    public void Initialize(RDShaderSpirV spirv, Rid multiMesh, Rid cubeMesh, Rid duckMesh, RDShaderSpirV? apicCode)
+    public void Initialize(RDShaderSpirV spirv, Rid multiMesh, Rid[] bodyMeshes, RDShaderSpirV? apicCode)
     {
         _rd = RenderingServer.GetRenderingDevice() ??
             throw new InvalidOperationException("需要支持计算着色器的 Forward+ 渲染设备。");
@@ -183,7 +222,8 @@ internal sealed class ParticleSolver
         _state = Own(_rd.StorageBufferCreate((uint)capacity*32));
         Rid Buffer(int bytes) => Own(_rd.StorageBufferCreate((uint)bytes));
         var transforms = RenderingServer.MultimeshGetBufferRdRid(multiMesh);
-        _grab = Buffer((int)StirOffset + 48); // Block grab data, then the water brush ray and acceleration.
+        _grab = Buffer((int)GravityDirectionOffset + 16);
+        SetGravityDirection(Vector3.Down);
         _workingState = Buffer(capacity * 32);
         EntryWater = Buffer(capacity * 32);
         _particleIds = Buffer(capacity * 4);
@@ -192,33 +232,34 @@ internal sealed class ParticleSolver
         _sortCells = Buffer((_sortCellCount + 1) * 4);
         _resources = new Rid[] { _workingState, Buffer(capacity*16), Buffer(capacity*4), Buffer(capacity*16),
             Buffer(_grid.X*_grid.Y*_grid.Z*4), Buffer(capacity*4), transforms, default, _grab, Buffer(capacity*48),
-            default, default, _state, _particleIds, _sortCells, default, default };
-        ResizeBlocks(cubeMesh,duckMesh,TankView.InitialBlockCapacity);
+            default, default, _state, _particleIds, _sortCells, default, default, EntryWater,
+            default, default, default, default, default };
+        ResizeBlocks(bodyMeshes,TankView.InitialBlockCapacity);
         ApplySettings(_settings);
         Reset();
     }
 
-    public void ResizeBlocks(Rid cubeMesh, Rid duckMesh, int capacity)
+    public void ResizeBlocks(Rid[] bodyMeshes, int capacity)
     {
-        var renderBuffer = RenderingServer.MultimeshGetBufferRdRid(cubeMesh);
-        var duckBuffer = RenderingServer.MultimeshGetBufferRdRid(duckMesh);
-        if (!renderBuffer.IsValid || !duckBuffer.IsValid)
-            throw new InvalidOperationException("无法取得物体实例缓冲区。");
+        ReadOnlySpan<int> meshBindings = stackalloc int[] { 7, 16, 18, 19, 20, 21, 22 };
+        for (int i=0; i<bodyMeshes.Length; i++) {
+            var buffer = RenderingServer.MultimeshGetBufferRdRid(bodyMeshes[i]);
+            if (!buffer.IsValid) throw new InvalidOperationException("无法取得物体实例缓冲区。");
+            _resources[meshBindings[i]] = buffer;
+        }
         var bodies = Own(_rd.StorageBufferCreate(checked((uint)capacity * BodyBytes)));
         var contacts = Own(_rd.StorageBufferCreate(checked((uint)capacity * (uint)Grid.Capacity * 16)));
         var partials = Own(_rd.StorageBufferCreate(checked((uint)capacity * MaxGroupsPerBlock * BlockPartialBytes)));
         if (_bodies.IsValid) {
-            _rd.BufferCopy(_bodies,bodies,0,0,(uint)(_materials.Count * BodyBytes));
+            _rd.BufferCopy(_bodies,bodies,0,0,(uint)(_bodyProperties.Count * BodyBytes));
             FreeOwned(_set);
             FreeOwned(_bodies);
             FreeOwned(_contacts);
             FreeOwned(_blockPartials);
         }
-        _resources[7] = renderBuffer;
         _resources[10] = _bodies = bodies;
         _resources[11] = _contacts = contacts;
         _resources[15] = _blockPartials = partials;
-        _resources[16] = duckBuffer;
         var uniforms = new Godot.Collections.Array<RDUniform>();
         for (int i = 0; i < _resources.Length; i++)
         {
@@ -226,9 +267,6 @@ internal sealed class ParticleSolver
             uniform.AddId(_resources[i]);
             uniforms.Add(uniform);
         }
-        using var entry = new RDUniform { UniformType = RD.UniformType.StorageBuffer, Binding = 17 };
-        entry.AddId(EntryWater);
-        uniforms.Add(entry);
         _set = Own(_rd.UniformSetCreate(uniforms, _shader, 0));
     }
 
@@ -240,16 +278,16 @@ internal sealed class ParticleSolver
         // Leave room for gravity-driven flow in the acoustic CFL budget.
         float soundSpeed = settings[WaterSettings.WcSoundSpeed];
         float speed = MathF.Sqrt(2 * settings[WaterSettings.Gravity] * Tank.Y) + 3;
-        _wcSubsteps = settings.Method == WaterSolver.Wcsph
+        _substeps = settings.Method == WaterSolver.Wcsph
             ? Mathf.CeilToInt(Dt * (soundSpeed + speed) / (0.25f * Support))
-            : 1;
-        float dt = Dt / _wcSubsteps;
+            : settings.Method == WaterSolver.Pbf ? _pbfSubsteps : 1;
+        float dt = Dt / _substeps;
         for (int pass = 0; pass < _constants.Length; pass++)
         {
             uint U(float f) => BitConverter.SingleToUInt32Bits(f);
             uint[] words = { (uint)_grid.X, (uint)_grid.Y, (uint)_grid.Z, (uint)Count,
                 U(Tank.X), U(Tank.Y), U(Tank.Z), U(Grid.Radius), U(Support), U(invRest), U(dt),
-                U(Spacing), (uint)pass, (uint)_materials.Count, (uint)BlockGroups, 0,
+                U(Spacing), (uint)pass, (uint)_bodyProperties.Count, (uint)BlockGroups, U(settings[WaterSettings.GlassFriction]),
                 U(settings[WaterSettings.Viscosity]), U(settings[WaterSettings.Cohesion]),
                 U(settings[WaterSettings.GlassAdhesion]), U(settings[WaterSettings.GlassDrag]),
                 U(settings[WaterSettings.Gravity]), U(MathF.Exp(-dt*settings[WaterSettings.Damping])),
@@ -260,7 +298,7 @@ internal sealed class ParticleSolver
                 U(Mathf.DegToRad(SolidExtensionAngle(settings[WaterSettings.ContactAngle]))), U(5*Spacing) };
             _constants[pass] = MemoryMarshal.AsBytes(words.AsSpan()).ToArray();
         }
-        for (int i=0; i<_materials.Count; i++) UpdateMaterial(i);
+        for (int i=0; i<_bodyProperties.Count; i++) UpdateMaterial(i);
     }
 
     // Blank et al., table 3. Linear interpolation for intermediate wetting angles.
@@ -282,15 +320,19 @@ internal sealed class ParticleSolver
 
     public void Reset(WaterStart start=WaterStart.Fall)
     {
+        _distanceToNextLayer = 0;
         _rd.BufferClear(EntryWater, 0, (uint)Grid.Capacity * 32);
-        SetCount(Grid.Count);
-        _materials.Clear();
+        SetCount(StartCount(start));
+        _bodyProperties.Clear();
         UpdateBodyCount();
         ReleaseGrab();
         _rd.BufferClear(_grab,StirOffset,48);
         ResetApic();
         _stirActive = false;
-        var seed = start switch { WaterStart.Basin => _stillWater, WaterStart.Drops => MakeDropState(), _ => _initial };
+        var seed = start switch {
+            WaterStart.Basin => _stillWater, WaterStart.Drops => MakeDropState(), WaterStart.WallDrops => _wallDrops,
+            _ => _initial
+        };
         _rd.BufferUpdate(_state, 0, (uint)seed.Length, seed);
         Advance(0);
     }
@@ -316,11 +358,12 @@ internal sealed class ParticleSolver
             var p=new Vector3(state[i],state[i+1],state[i+2]);
             if(p.DistanceSquaredTo(center)<clearance*clearance) return (Count,"这里已有水，请选择水面上方的空处");
         }
-        for(int i=0;i<_materials.Count;i++) {
-            var b=ReadBlock(i,0,BodyHeaderBytes);
+        for(int i=0;i<_bodyProperties.Count;i++) {
+            var b=CubeSnapshot(i);
             var basis=new Basis(b[0],b[1],b[2],b[4],b[5],b[6],b[8],b[9],b[10]);
             var local=basis.Transposed()*(center-new Vector3(b[3],b[7],b[11]));
-            bool overlaps = b[27] < 0 ? DuckCollision.OverlapsSphere(local,clearance)
+            var collision = CompoundCollision.For(_bodyProperties[i].Shape);
+            bool overlaps = collision != null ? collision.OverlapsSphere(local,clearance)
                 : (local.Abs()-Vector3.One*CubeHalf).Max(Vector3.Zero).LengthSquared()<clearance*clearance;
             if(overlaps)
                 return (Count,"这里已有物体，请选择空处");
@@ -348,6 +391,44 @@ internal sealed class ParticleSolver
         return (Count,"");
     }
 
+    private Vector2[] MakeEmitterDisk()
+    {
+        var sites = new List<Vector2>();
+        int reach = Mathf.FloorToInt(EmitterRadius / Spacing);
+        for (int z = -reach; z <= reach; z++)
+        for (int x = -reach; x <= reach; x++) {
+            var offset = new Vector2(x, z) * Spacing;
+            if (offset.LengthSquared() <= EmitterRadius * EmitterRadius) sites.Add(offset);
+        }
+        return sites.ToArray();
+    }
+
+    private void EmitLayer(Vector3 nozzle, bool sorting)
+    {
+        int added = Math.Min(_emitterSites.Length, Grid.Capacity - Count);
+        // The leading disk may have travelled a fraction of a step before this batch.
+        // Keep it inside the floor even when the cursor is aimed at the very bottom.
+        float height = Mathf.Max(Grid.Radius, nozzle.Y + (float)_distanceToNextLayer);
+        for (int i = 0; i < added; i++) {
+            int n = i * 8;
+            _emitterParticles[n] = nozzle.X + _emitterSites[i].X;
+            _emitterParticles[n + 1] = height;
+            _emitterParticles[n + 2] = nozzle.Z + _emitterSites[i].Y;
+            _emitterParticles[n + 3] = 1;
+            _emitterParticles[n + 5] = -EmitterSpeed;
+            _emitterIds[i] = Count + i;
+        }
+        // A sort reads canonical insertion order. Between sorts, the unused tail of
+        // working memory can accept these same new IDs without moving existing water.
+        var state = MemoryMarshal.AsBytes(_emitterParticles.AsSpan(0, added * 8));
+        _rd.BufferUpdate(sorting ? _state : _workingState, (uint)Count * 32, (uint)state.Length, state);
+        if (!sorting) {
+            var ids = MemoryMarshal.AsBytes(_emitterIds.AsSpan(0, added));
+            _rd.BufferUpdate(_particleIds, (uint)Count * 4, (uint)ids.Length, ids);
+        }
+        SetCount(Count + added);
+    }
+
     public void Throw(Vector2 target, BlockMaterial kind, int renderSlot)
     {
         float vx = target.X <= Tank.X/2 ? 1.45f : -1.45f;
@@ -356,15 +437,15 @@ internal sealed class ParticleSolver
         float x = Mathf.Clamp(target.X - 0.42f*vx, extents.X, Tank.X-extents.X);
         float z = Mathf.Clamp(target.Y, extents.Z, Tank.Z-extents.Z);
         SpawnBody(new Vector3(x, Tank.Y+extents.Y+0.04f, z), orientation,
-            new Vector3(vx,-2,0), new Vector3(-0.7f,0.85f,-2), kind, renderSlot);
+            new Vector3(vx,-2,0), new Vector3(-0.7f,0.85f,-2), kind, BodyShape.Cube, renderSlot);
     }
 
-    public void PlaceBody(Vector3 center, BlockMaterial kind, int renderSlot) =>
-        SpawnBody(center, Basis.Identity, Vector3.Zero, Vector3.Zero, kind, renderSlot);
+    public void PlaceBody(Vector3 center, BlockMaterial kind, BodyShape shape, int renderSlot) =>
+        SpawnBody(center, OceanProps.PlacementBasis(shape), Vector3.Zero, Vector3.Zero, kind, shape, renderSlot);
 
-    private void SpawnBody(Vector3 center, Basis orientation, Vector3 velocity, Vector3 spin, BlockMaterial kind, int renderSlot)
+    private void SpawnBody(Vector3 center, Basis orientation, Vector3 velocity, Vector3 spin, BlockMaterial kind, BodyShape shape, int renderSlot)
     {
-        int index = _materials.Count;
+        int index = _bodyProperties.Count;
         Span<float> body = stackalloc float[BodyBytes / sizeof(float)];
         body.Clear();
         ReadOnlySpan<float> header = stackalloc float[] {
@@ -373,9 +454,11 @@ internal sealed class ParticleSolver
             orientation.X.Z,orientation.Y.Z,orientation.Z.Z,center.Z, velocity.X,velocity.Y,velocity.Z,CubeHalf,
             spin.X,spin.Y,spin.Z,0, 0,0,0,0, 0,0,(int)kind,renderSlot };
         header.CopyTo(body);
-        if (renderSlot < 0) DuckCollision.Write(body[(BodyHeaderBytes / sizeof(float))..]);
+        var collision = body[(BodyHeaderBytes / sizeof(float))..];
+        CompoundCollision.For(shape)?.Write(collision);
+        collision[11] = (int)shape;
         _rd.BufferUpdate(_bodies,(uint)(index*BodyBytes),BodyBytes,MemoryMarshal.AsBytes(body));
-        _materials.Add(kind);
+        _bodyProperties.Add((kind,shape));
         UpdateBodyCount();
         UpdateMaterial(index);
         RunPass(Pass.DrawBlocks);
@@ -384,7 +467,7 @@ internal sealed class ParticleSolver
     private void UpdateBodyCount()
     {
         foreach (var constants in _constants)
-            BitConverter.TryWriteBytes(constants.AsSpan(13 * sizeof(uint)), (uint)_materials.Count);
+            BitConverter.TryWriteBytes(constants.AsSpan(13 * sizeof(uint)), (uint)_bodyProperties.Count);
     }
 
     public void SetGrabRay(Vector3 origin, Vector3 direction, bool pick)
@@ -405,10 +488,23 @@ internal sealed class ParticleSolver
 
     public void ReleaseGrab() => _rd.BufferClear(_grab,32,32);
 
+    public void SetGravityDirection(Vector3 direction)
+    {
+        Span<float> values = stackalloc float[] { direction.X, direction.Y, direction.Z, 0 };
+        _rd.BufferUpdate(_grab, GravityDirectionOffset, 16, MemoryMarshal.AsBytes(values));
+    }
+
     private void UpdateMaterial(int index)
     {
-        int id=(int)_materials[index];
-        Span<float> density=stackalloc float[]{_settings[WaterSettings.MaterialDensity[id]]};
+        var (material, shape) = _bodyProperties[index];
+        int id=(int)material;
+        // Sea-floor props sink in water. The sailboat uses the configured pine density.
+        float bodyDensity = shape switch {
+            BodyShape.Starfish => 1.3f,
+            BodyShape.Coral => 2.0f,
+            _ => _settings[WaterSettings.MaterialDensity[id]]
+        };
+        Span<float> density=stackalloc float[]{bodyDensity};
         Span<float> contact=stackalloc float[]{_settings[WaterSettings.MaterialFriction[id]],_settings[WaterSettings.MaterialBounce[id]]};
         uint offset = (uint)(index * BodyBytes);
         _rd.BufferUpdate(_bodies,offset+76,4,MemoryMarshal.AsBytes(density));
@@ -431,15 +527,34 @@ internal sealed class ParticleSolver
         _stirActive = active;
     }
 
-    public void Advance(int steps, WaterStir stir = default)
+    public void Advance(int steps, WaterStir stir = default, Vector3? emitter = null)
     {
         UpdateStir(stir);
+        if (emitter is Vector3 point) {
+            emitter = point.IsFinite() && point == point.Clamp(Vector3.Zero, Tank)
+                ? point.Clamp(Grid.EmitterMargin, Tank - Grid.EmitterMargin) : null;
+        }
+        if (steps > 0 && !emitter.HasValue) _distanceToNextLayer = 0;
+        const double travelPerStep = (double)EmitterSpeed * Dt;
         // Verification and replay can submit more steps than a live frame.
         do
         {
             bool sort = steps == 0 || _stepsSinceSort == SortInterval;
             if (sort) _stepsSinceSort = 0;
             int batch = Math.Min(steps, SortInterval - _stepsSinceSort);
+            if (steps > 0 && emitter is Vector3 nozzle && Count < Grid.Capacity) {
+                while (_distanceToNextLayer <= 0 && Count < Grid.Capacity) {
+                    EmitLayer(nozzle, sort);
+                    _distanceToNextLayer += Spacing;
+                }
+                // Split a multi-step frame exactly where a new disk of water emerges.
+                if (Count < Grid.Capacity) {
+                    batch = Math.Min(batch, (int)Math.Ceiling(_distanceToNextLayer / travelPerStep));
+                    _distanceToNextLayer -= batch * travelPerStep;
+                } else {
+                    _distanceToNextLayer = 0;
+                }
+            }
             AdvanceBatch(batch, sort);
             _stepsSinceSort += batch;
             steps -= batch;
@@ -469,22 +584,22 @@ internal sealed class ParticleSolver
             Dispatch(list, Pass.Density);
         }
         for (int s = 0; s < steps; s++)
-        for (int substep = 0; substep < _wcSubsteps; substep++)
+        for (int substep = 0; substep < _substeps; substep++)
         {
-            if (_materials.Count > 0) {
+            if (_bodyProperties.Count > 0) {
                 Dispatch(list, Pass.SampleBlockWater);
                 Dispatch(list, Pass.MoveCube);
             }
-            if (_materials.Count > 1) Dispatch(list, Pass.CollideBlocks);
+            if (_bodyProperties.Count > 1) Dispatch(list, Pass.CollideBlocks);
             int iterations = (int)_settings[WaterSettings.Iterations];
             if (_settings.Method == WaterSolver.Pbf) AdvancePbf(list, iterations);
             else AdvanceAlternative(list, iterations);
-            if (_materials.Count > 0) {
+            if (_bodyProperties.Count > 0) {
                 Dispatch(list, Pass.SumBlockContacts);
                 Dispatch(list, Pass.ReactCube);
             }
         }
-        if (_materials.Count > 0) Dispatch(list, Pass.DrawBlocks);
+        if (_bodyProperties.Count > 0) Dispatch(list, Pass.DrawBlocks);
         Dispatch(list, Pass.Draw);
         _rd.ComputeListEnd();
     }
@@ -615,14 +730,14 @@ internal sealed class ParticleSolver
         int items = pass switch {
             Pass.AllocateCells => _sortCellCount,
             Pass.ClearGrid => _grid.X * _grid.Y * _grid.Z,
-            Pass.MoveCube or Pass.ReactCube => 64 * _materials.Count,
+            Pass.MoveCube or Pass.ReactCube => 64 * _bodyProperties.Count,
             Pass.SampleBlockWater or Pass.SumBlockContacts => 64 * BlockGroups,
             Pass.PickCube or Pass.CollideBlocks => 1,
-            Pass.DrawBlocks => _materials.Count,
+            Pass.DrawBlocks => _bodyProperties.Count,
             _ => Count
         };
         _rd.ComputeListSetPushConstant(list, args, (uint)args.Length);
-        uint rows = pass is Pass.SampleBlockWater or Pass.SumBlockContacts ? (uint)_materials.Count : 1;
+        uint rows = pass is Pass.SampleBlockWater or Pass.SumBlockContacts ? (uint)_bodyProperties.Count : 1;
         _rd.ComputeListDispatch(list, (uint)((items + 63) / 64), rows, 1);
         if (pass != Pass.Draw) _rd.ComputeListAddBarrier(list);
     }
@@ -633,13 +748,14 @@ internal sealed class ParticleSolver
     public float[] DynamicsSnapshot(int index) => ReadBlock(index,64,48);
     private float[] ReadBlock(int index, uint offset, uint bytes)
     {
-        if (_materials.Count == 0) return new float[bytes / 4];
-        if (index == -1) index = _materials.Count-1;
-        if ((uint)index >= _materials.Count) throw new ArgumentOutOfRangeException(nameof(index));
+        if (_bodyProperties.Count == 0) return new float[bytes / 4];
+        if (index == -1) index = _bodyProperties.Count-1;
+        if ((uint)index >= _bodyProperties.Count) throw new ArgumentOutOfRangeException(nameof(index));
         return MemoryMarshal.Cast<byte,float>(_rd.BufferGetData(_bodies,(uint)(index*BodyBytes)+offset,bytes)).ToArray();
     }
     public void RestoreWaterForCheck(float[] water)
     {
+        _distanceToNextLayer = 0;
         _rd.BufferClear(EntryWater, 0, (uint)Grid.Capacity * 32);
         SetCount(water.Length/8);
         ResetApic();

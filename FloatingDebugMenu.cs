@@ -6,10 +6,20 @@ internal partial class FloatingDebugMenu : Control
 {
     private const string PlacementFile = "user://debug_home.cfg";
     private const float Margin = 12;
-    private const float Gap = 8;
+    private const float Gap = 14;
+    private const int HeaderGap = 6;
+    private const int PageGutter = 4;
+    private const int TopPadding = 16, BottomPadding = 12;
     private readonly Panel _handle = new() { Name = "DebugHome", MouseDefaultCursorShape = CursorShape.PointingHand };
     private readonly Control _dismiss = new() { Visible = false };
-    private readonly PanelContainer _panel = new() { Name = "DebugMenu", Visible = false, CustomMinimumSize = new Vector2(252, 0) };
+    private readonly PanelContainer _panel = new() { Name = "DebugMenu", Visible = false };
+    private readonly TextureRect _icon = new() { MouseFilter = MouseFilterEnum.Ignore,
+        ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize, StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered };
+    private readonly ScrollContainer _scroll = new() { Name = "PageViewport", FollowFocus = true,
+        HorizontalScrollMode = ScrollContainer.ScrollMode.ShowNever, VerticalScrollMode = ScrollContainer.ScrollMode.Auto };
+    private VBoxContainer? _pages;
+    private Tween? _handleTween;
+    private bool _pointed;
     internal VBoxContainer Content { get; } = new();
     internal Action? Opening { get; set; }
     internal bool IsOpen => _panel.Visible;
@@ -39,36 +49,57 @@ internal partial class FloatingDebugMenu : Control
             }
         };
         AddChild(_panel);
-        var shell = new StyleBoxFlat { BgColor = new Color("202930fa"), BorderColor = new Color("a8bfca35"),
-            ShadowColor = new Color("00000059"), ShadowSize = 9, ShadowOffset = new Vector2(0, 3),
-            ContentMarginLeft = 14, ContentMarginRight = 14, ContentMarginTop = 12, ContentMarginBottom = 14 };
-        shell.SetCornerRadiusAll(18);
-        shell.SetBorderWidthAll(1);
+        var shell = HomeCategoryButton.Slice("panel-shell", 16);
+        shell.ContentMarginLeft = shell.ContentMarginRight = 18;
+        shell.ContentMarginTop = TopPadding;
+        shell.ContentMarginBottom = BottomPadding;
         _panel.AddThemeStyleboxOverride("panel", shell);
         _panel.AddChild(Content);
-        Content.AddThemeConstantOverride("separation", 9);
+        Content.AddThemeConstantOverride("separation", HeaderGap);
         AddChild(_handle);
-        _handle.Size = new Vector2(48, 48);
+        _handle.Size = new Vector2(50, 50);
         _handle.TooltipText = "水流控制台 · 点按打开，拖动放置";
         _handle.AccessibilityName = "水流控制台";
         _handle.FocusMode = FocusModeEnum.All;
-        var buttonStyle = new StyleBoxFlat { BgColor = new Color("263038de"), BorderColor = new Color("c5d3dc49"),
-            ShadowColor = new Color("00000042"), ShadowSize = 3 };
-        buttonStyle.SetCornerRadiusAll(14);
-        buttonStyle.SetBorderWidthAll(1);
-        _handle.AddThemeStyleboxOverride("panel", buttonStyle);
-        _handle.Draw += () => {
-            var center = _handle.Size / 2;
-            _handle.DrawCircle(center, 16, new Color("dde7ed46"), true, -1, true);
-            _handle.DrawCircle(center, 13, new Color("d8e2e994"), true, -1, true);
-            _handle.DrawCircle(center, 10, new Color("eef3f5"), true, -1, true);
-        };
+        _handle.AddThemeStyleboxOverride("panel", new StyleBoxEmpty());
+        _icon.Texture = GD.Load<Texture2D>("res://UI/Home/home-assistive.png");
+        _handle.AddChild(_icon);
+        _icon.SetAnchorsAndOffsetsPreset(LayoutPreset.FullRect);
+        _icon.PivotOffset = _handle.Size / 2;
+        _icon.Modulate = new Color(1, 1, 1, 0.64f);
+        _handle.MouseEntered += () => { _pointed = true; UpdateHandle(); };
+        _handle.MouseExited += () => { _pointed = false; UpdateHandle(); };
+        _handle.FocusEntered += UpdateHandle;
+        _handle.FocusExited += UpdateHandle;
         _handle.GuiInput += HandleInput;
         GetWindow().FocusExited += CancelDrag;
         TreeExiting += () => GetWindow().FocusExited -= CancelDrag;
         Resized += Layout;
         _panel.Resized += PlaceMenu;
         Layout();
+    }
+
+    internal void AttachPages(VBoxContainer pages)
+    {
+        _pages = pages;
+        Content.AddChild(_scroll);
+        // Leave room above and below the grid so the lifted face is not clipped.
+        var padding = new MarginContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
+        padding.AddThemeConstantOverride("margin_top", PageGutter);
+        padding.AddThemeConstantOverride("margin_bottom", PageGutter);
+        _scroll.AddChild(padding);
+        padding.AddChild(pages);
+        pages.MinimumSizeChanged += FitPage;
+    }
+
+    private void UpdateHandle()
+    {
+        if (!IsInsideTree()) return;
+        bool bright = IsOpen || _pointed || _pressed || _handle.HasFocus();
+        _handleTween?.Kill();
+        _handleTween = CreateTween().SetParallel().SetTrans(Tween.TransitionType.Quad).SetEase(Tween.EaseType.Out);
+        _handleTween.TweenProperty(_icon, "modulate:a", bright ? 1f : 0.64f, 0.14);
+        _handleTween.TweenProperty(_icon, "scale", Vector2.One * (_pressed ? 0.96f : 1f), 0.09);
     }
 
     // Godot also routes the primary touch through its standard mouse emulation.
@@ -82,6 +113,7 @@ internal partial class FloatingDebugMenu : Control
                 _dragging = false;
                 _press = pointer;
                 _offset = button.Position;
+                UpdateHandle();
             } else if (_pressed) {
                 if (_dragging) {
                     MoveHandle(pointer);
@@ -105,7 +137,7 @@ internal partial class FloatingDebugMenu : Control
         _handle.AcceptEvent();
     }
 
-    private void CancelDrag() { _pressed = _dragging = false; }
+    private void CancelDrag() { _pressed = _dragging = false; UpdateHandle(); }
     private Vector2 Travel => (Size - _handle.Size - Vector2.One * (2 * Margin)).Max(Vector2.Zero);
     private void MoveHandle(Vector2 pointer)
     {
@@ -116,13 +148,20 @@ internal partial class FloatingDebugMenu : Control
     private void Layout()
     {
         _handle.Position = (Vector2.One * Margin + Travel * _placement).Round();
-        PlaceMenu();
+        FitPage();
     }
     internal void FitPage()
     {
+        if (_pages == null || !IsOpen) return;
+        float available = Size.Y - Margin * 2 - TopPadding - BottomPadding - HeaderGap
+            - Content.GetChild<Control>(0).GetCombinedMinimumSize().Y;
+        float pageHeight = _pages.GetCombinedMinimumSize().Y + PageGutter * 2;
+        _scroll.CustomMinimumSize = new Vector2(0, Mathf.Min(pageHeight, Mathf.Max(1,available)));
+        _panel.CustomMinimumSize = new Vector2(Mathf.Clamp(Size.X - 2*Margin, 1, 311), 0);
         _panel.ResetSize();
         PlaceMenu();
     }
+    internal void ScrollToTop() => _scroll.ScrollVertical = 0;
     private void PlaceMenu()
     {
         if (!IsOpen) return;
@@ -143,6 +182,7 @@ internal partial class FloatingDebugMenu : Control
         Opening?.Invoke();
         _dismiss.Show();
         _panel.Show();
+        UpdateHandle();
         FitPage();
         Callable.From(FitPage).CallDeferred();
     }
@@ -150,5 +190,6 @@ internal partial class FloatingDebugMenu : Control
     {
         _dismiss.Hide();
         _panel.Hide();
+        UpdateHandle();
     }
 }

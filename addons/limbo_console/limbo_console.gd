@@ -2,6 +2,8 @@ extends CanvasLayer
 ## LimboConsole
 
 signal toggled(is_shown)
+signal line_printed(line: String)
+signal output_cleared
 
 const THEME_DEFAULT := "res://addons/limbo_console/res/default_theme.tres"
 
@@ -228,6 +230,12 @@ func toggle_history() -> void:
 ## Clears all messages in the console.
 func clear_console() -> void:
 	_output.text = ""
+	output_cleared.emit()
+
+
+## Returns submitted commands, newest first, for alternate command entries.
+func get_command_history() -> PackedStringArray:
+	return _history.fuzzy_match("")
 
 
 ## Erases the history that is persisted to the disk
@@ -270,8 +278,10 @@ func print_line(p_line: String, p_stdout: bool = _options.print_to_stdout) -> vo
 	if _silent:
 		return
 	_output.text += p_line + "\n"
+	var plain := Util.bbcode_strip(p_line)
+	line_printed.emit(plain)
 	if p_stdout:
-		print(Util.bbcode_strip(p_line))
+		print(plain)
 
 
 ## Registers a callable as a command, with optional name and description.
@@ -885,19 +895,8 @@ func _reverse_autocomplete():
 
 ## Updates autocomplete suggestions and hint based on user input.
 func _update_autocomplete() -> void:
-	var argv: PackedStringArray = _expand_alias(_parse_command_line(_entry.text))
-	if _entry.text.right(1) == ' ' or argv.size() == 0:
-		argv.append("")
-	var command_name: String = argv[0]
-	var last_arg: int = argv.size() - 1
-	if _autocomplete_matches.is_empty() and not _entry.text.is_empty():
-		if last_arg == 0 and not argv[0].is_empty() \
-			and len(argv[0].split(" ")) <= 1:
-			_add_first_input_autocompletes(command_name)
-		elif last_arg != 0:
-			_add_argument_autocompletes(argv)
-			_add_subcommand_autocompletes(_entry.text)
-			_add_history_autocompletes()
+	if _autocomplete_matches.is_empty():
+		_autocomplete_matches = get_completions(_entry.text)
 
 	if _autocomplete_matches.size() > 0 \
 			and _autocomplete_matches[0].length() > _entry.text.length() \
@@ -907,20 +906,38 @@ func _update_autocomplete() -> void:
 		_entry.autocomplete_hint = ""
 
 
+## Returns full replacement strings without changing the console entry or its completion cycle.
+func get_completions(typed_val: String) -> PackedStringArray:
+	var matches := PackedStringArray()
+	if typed_val.is_empty():
+		return matches
+	var argv := _expand_alias(_parse_command_line(typed_val))
+	if typed_val.ends_with(" ") or argv.is_empty():
+		argv.append("")
+	if argv.size() == 1:
+		if not argv[0].is_empty() and not argv[0].contains(" "):
+			_add_first_input_autocompletes(argv[0], matches)
+	else:
+		_add_argument_autocompletes(argv, typed_val, matches)
+		_add_subcommand_autocompletes(typed_val, matches)
+		_add_history_autocompletes(typed_val, matches)
+	return matches
+
+
 ## Adds auto completes for the first index of a registered
 ## commands when the command is split on " "
-func _add_first_input_autocompletes(command_name: String) -> void:
+func _add_first_input_autocompletes(command_name: String, results: PackedStringArray) -> void:
 	for cmd_name in get_command_names(true):
 		var first_input: String = cmd_name.split(" ")[0]
 		if first_input.begins_with(command_name) and \
-			 first_input not in _autocomplete_matches:
-				_autocomplete_matches.append(first_input)
-	_autocomplete_matches.sort()
+			 first_input not in results:
+				results.append(first_input)
+	results.sort()
 
 
 ## Adds auto-completes based on user added arguments for a command. [br]
 ## p_argv is expected to contain full command as the first element (including subcommands).
-func _add_argument_autocompletes(p_argv: PackedStringArray) -> void:
+func _add_argument_autocompletes(p_argv: PackedStringArray, typed_val: String, results: PackedStringArray) -> void:
 	if p_argv.is_empty():
 		return
 	var command: String = p_argv[0]
@@ -933,23 +950,23 @@ func _add_argument_autocompletes(p_argv: PackedStringArray) -> void:
 		var matches: PackedStringArray = []
 		for value in argument_values:
 			if str(value).begins_with(p_argv[last_arg]):
-				matches.append(_entry.text.substr(0, _entry.text.length() - p_argv[last_arg].length()) + str(value))
+				matches.append(typed_val.substr(0, typed_val.length() - p_argv[last_arg].length()) + str(value))
 		matches.sort()
-		_autocomplete_matches.append_array(matches)
+		results.append_array(matches)
 
 
 ## Adds auto-completes based on the history
-func _add_history_autocompletes() -> void:
+func _add_history_autocompletes(typed_val: String, results: PackedStringArray) -> void:
 	if _options.autocomplete_use_history_with_matches or \
-			len(_autocomplete_matches) == 0:
+			results.is_empty():
 		for i in range(_history.size() - 1, -1, -1):
-			if _history.get_entry(i).begins_with(_entry.text):
-				_autocomplete_matches.append(_history.get_entry(i))
+			if _history.get_entry(i).begins_with(typed_val):
+				results.append(_history.get_entry(i))
 
 
 ## Adds subcommand auto-complete suggestions based on registered commands
 ## and the current user input
-func _add_subcommand_autocompletes(typed_val: String) -> void:
+func _add_subcommand_autocompletes(typed_val: String, results: PackedStringArray) -> void:
 	var command_names: PackedStringArray = get_command_names(true)
 	var typed_val_tokens: PackedStringArray = typed_val.split(" ")
 	var result: Dictionary = {} # Hashset. "autocomplete" => N/A
@@ -967,14 +984,14 @@ func _add_subcommand_autocompletes(typed_val: String) -> void:
 		if last_match < len(typed_val_tokens) - 1:
 			continue
 
-		if len(cmd_split) >= len(typed_val_tokens) \
+		if last_match < len(cmd_split) \
 			and cmd_split[last_match].begins_with(typed_val_tokens[-1]):
 			var partial_cmd_arr: PackedStringArray = cmd_split.slice(0, last_match + 1)
 			result.get_or_add(" ".join(partial_cmd_arr))
 
 	var matches = result.keys()
 	matches.sort()
-	_autocomplete_matches.append_array(matches)
+	results.append_array(matches)
 
 
 func _clear_autocomplete() -> void:

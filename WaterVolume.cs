@@ -60,7 +60,8 @@ internal sealed class WaterVolume
         Span<int> pc=stackalloc int[]{cells.X,cells.Y,cells.Z,count,_lattice.X,_lattice.Y,_lattice.Z,0,
             F(tank.X),F(tank.Y),F(tank.Z),F(grid.Spacing),
             F(settings[WaterSettings.FitReach]),F(settings[WaterSettings.RimStretch]),F(settings[WaterSettings.RimSmooth]),F(settings[WaterSettings.SheetContinuity]),
-            F(settings[WaterSettings.DropSupport]),F(settings[WaterSettings.SheetSupport]),F(settings[WaterSettings.SprayScale]),F(entryStrength)};
+            F(settings[WaterSettings.DropSupport]),F(settings[WaterSettings.SheetSupport]),F(settings[WaterSettings.SprayScale]),F(entryStrength),
+            F(settings[WaterSettings.CrestDetail]),0,0,0};
         long list=_rd.ComputeListBegin();
         _rd.ComputeListBindComputePipeline(list,_pipeline);
         _rd.ComputeListBindUniformSet(list,_set,0);

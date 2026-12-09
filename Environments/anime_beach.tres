@@ -1,0 +1,21 @@
+[gd_resource type="Environment" load_steps=5 format=3]
+
+[ext_resource type="Texture2D" path="res://Environments/anime-day-cumulus.png" id="panorama"]
+[ext_resource type="Shader" path="res://Shaders/AnimeBeachSky.gdshader" id="sky_shader"]
+
+[sub_resource type="ShaderMaterial" id="BeachMaterial"]
+shader = ExtResource("sky_shader")
+shader_parameter/panorama = ExtResource("panorama")
+
+[sub_resource type="Sky" id="BeachSky"]
+sky_material = SubResource("BeachMaterial")
+
+[resource]
+background_mode = 2
+sky = SubResource("BeachSky")
+sky_custom_fov = 60.0
+sky_rotation = Vector3(0, 4.19, 0)
+ambient_light_source = 2
+ambient_light_color = Color(0.796078, 0.87451, 0.921569, 1)
+ambient_light_energy = 0.72
+reflected_light_source = 1
