@@ -192,3 +192,7 @@ APIC 暂缓接入。线性速度传输配合较低内聚力能让撞壁后的水
 [求解器、水面重建与验证命令](README.txt)
 
 海滩背景试稿存放在 `Environments`，素材均采用 CC0 授权。 [动画积云全景](https://3d.freegameui.net/en/skyboxes/anime-day-cumulus) · [Andreas Mischok 的蒙德洛海滩全景](https://polyhaven.com/a/spiaggia_di_mondello)
+
+## 许可证
+
+除第三方内容外，本项目采用 [MIT 许可证](LICENSE)。第三方插件、字体、模型、环境及水纹素材仍遵循各自的许可证和署名要求；素材来源见上文，随附许可文件保留在相应目录中。
